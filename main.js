@@ -139,6 +139,7 @@
     if(state[k] === v) return;
     state[k] = v;
     engine.set(k, v);
+    if(k === 'mode') mediaInfo();
     sync(k);
     if(k === 'nature') sync('natureLevel');
     save();
@@ -379,7 +380,7 @@
     status('closing');
     engine.closing(() => {
       closing = false; playing = false;
-      status('welcome back');
+      status('welcome back'); mediaInfo();
       remaining = LENGTHS[lengthIdx] * 60; showTimer();
     });
   }
@@ -489,8 +490,63 @@
   const playBtn = $('play'), statusEl = $('status');
   let started = false, playing = false;
 
-  async function wake(){ try { if('wakeLock' in navigator) await navigator.wakeLock.request('screen'); } catch(e) {} }
-  document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible' && playing) wake(); });
+  // the screen stays awake only while the controls are shown; with them hidden (h) it may sleep
+  let screenLock = null;
+  async function wake(){
+    if(!playing || screenLock || body.classList.contains('hidden') || !('wakeLock' in navigator)) return;
+    try {
+      const l = screenLock = await navigator.wakeLock.request('screen');
+      l.addEventListener('release', () => { if(screenLock === l) screenLock = null; });
+    } catch(e) { screenLock = null; }
+  }
+  function letSleep(){ const l = screenLock; screenLock = null; if(l) l.release().catch(() => {}); }
+
+  // iPhone and iPad: a silent <audio> loop keeps the page playing with the screen locked (as AMB-1 does),
+  // and the Media Session puts still on the lock screen with play and pause
+  const UA = navigator.userAgent;
+  const IOS = /iPhone|iPad|iPod/i.test(UA) || (/Macintosh/.test(UA) && navigator.maxTouchPoints > 1);
+  let silent = null;
+  function silentWav(){
+    const sr = 8000, n = sr, b = new ArrayBuffer(44 + 2 * n), v = new DataView(b);   // one second of 16-bit mono zeros
+    const str = (o, t) => { for(let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + 2 * n, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    str(36, 'data'); v.setUint32(40, 2 * n, true);
+    return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+  }
+  function keepPlaying(){
+    if(!IOS) return;
+    try { if(navigator.audioSession) navigator.audioSession.type = 'playback'; } catch(e) {}
+    if(!silent){
+      silent = document.createElement('audio');
+      silent.setAttribute('playsinline', ''); silent.setAttribute('webkit-playsinline', '');
+      silent.loop = true; silent.preload = 'auto'; silent.src = silentWav();
+      silent.style.display = 'none'; document.body.appendChild(silent);
+    }
+    if(silent.paused) silent.play().catch(() => {});
+  }
+  function mediaInfo(){
+    const ms = navigator.mediaSession; if(!ms || !started) return;
+    try {
+      const m = MOODS.find(x => x[0] === state.mode);
+      if(window.MediaMetadata) ms.metadata = new MediaMetadata({ title: 'still', artist: m ? m[1] : state.mode, album: 'still' });
+      ms.playbackState = playing ? 'playing' : 'paused';
+    } catch(e) {}
+  }
+  function mediaControls(){
+    const ms = navigator.mediaSession; if(!ms) return;
+    const on = (a, fn) => { try { ms.setActionHandler(a, fn); } catch(e) {} };
+    on('play', () => { if(!playing) togglePlay(); });
+    on('pause', () => { if(playing && !closing) flip(); });
+    mediaInfo();
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if(document.visibilityState !== 'visible' || !started) return;
+    if(silent && silent.paused) silent.play().catch(() => {});
+    if(playing) wake();
+  });
 
   function status(text){ statusEl.textContent = text; }
   function begin(){
@@ -499,6 +555,8 @@
     body.classList.add('started');
     engine.onNote = glimmer;
     engine.start();
+    keepPlaying();
+    mediaControls();
     wake();
     status('');
     playBtn.setAttribute('aria-label', 'pause');
@@ -517,13 +575,19 @@
     if(playing && (Date.now() - wokeAt < 1500 || (engine.ctx && engine.ctx.state !== 'running'))){
       wokeAt = 0; engine.unlock(); return;
     }
+    flip();
+  }
+  // pause or continue (the button, space, the lock screen)
+  function flip(){
     playing = !playing;
     if(playing){
       engine.resume(); status('');
       if(LENGTHS[lengthIdx] && remaining <= 0) remaining = LENGTHS[lengthIdx] * 60;
       timerLast = Date.now(); armTimerEnd();
+      keepPlaying(); wake();
     } else { engine.pause(); status('resting'); clearTimeout(timerEnd); }
     playBtn.setAttribute('aria-label', playing ? 'pause' : 'continue');
+    mediaInfo();
   }
   playBtn.addEventListener('click', togglePlay);
 
@@ -536,7 +600,10 @@
       if(aboutEl.classList.contains('open')) closeAbout();
       else if(sheet.classList.contains('open')) closeSheet();
     }
-    else if(k === 'h'){ body.classList.toggle('hidden'); if(body.classList.contains('hidden')) feedback(null, 'h · to return', 1800); }
+    else if(k === 'h'){
+      body.classList.toggle('hidden');
+      if(body.classList.contains('hidden')){ feedback(null, 'h · to return', 1800); letSleep(); } else wake();
+    }
   });
 
   // ------------------------------------------------------------ the sky: a quiet wash of colour
