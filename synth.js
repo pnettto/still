@@ -37,7 +37,7 @@ function StillSynthModule(G){
   };
   const MOODS = {
     here:    { scale: ION, melody: [0, 1, 2, 4, 5], chords: HERE_CHORDS,
-               pad: 'here', drone: 'here', chordLen: 1, motion: 'here', reg: 0, density: 1, bright: 1 },
+               pad: 'here', drone: 'here', chordLen: 1, motion: 'here', reg: 0, density: 1, bright: 1, padSpread: 0.4 },
     dawn:    { scale: LYD, melody: [0, 1, 2, 3, 4, 6], prog: [0, 1, 5, 0, 4, 1], voicing: 'air',
                pad: 'air', drone: 'light', chordLen: 0.75, motion: 'rise', reg: 12, density: 1.35, bright: 1.8, padLevel: 1.35 },
     soulful: { scale: DOR, melody: [0, 2, 3, 4, 5, 6], prog: [0, 3, 0, 6, 2, 3],
@@ -469,6 +469,7 @@ function StillSynthModule(G){
   // its work (FFT, multiply-adds, inverse FFT) is spread evenly over the blocks of that partition, and no
   // block has to do a big stage's work at once (the same arithmetic, so the same sound)
   const MAX_VOICES = 24;
+  const BREATHE = [1, 1.21, 1.43, 1.67, 1.92, 2.2];   // the pads' tones: their own cycles
   const STAGES = [[BLOCK, 0], [BLOCK * 4, BLOCK * 8], [BLOCK * 16, BLOCK * 32], [BLOCK * 64, BLOCK * 128]];
   // the steps of a stage's job, and their rough cost (in inner-loop iterations)
   const J_REV = 0, J_PASS = 1, J_SPLIT = 2, J_ZERO = 3, J_MAC = 4, J_Z = 5, J_IREV = 6, J_IPASS = 7, J_ACC = 8;
@@ -852,14 +853,24 @@ function StillSynthModule(G){
     _pad(chord, when, dur){
       const base = this.base, envs = [], oscs = [];
       const P = PADS[this.mood.pad] || PADS.here;
+      // each tone breathes on its own cycle (AMB-1: ×1, 1.21, 1.43, 1.67…, each ±15%): it comes in a little
+      // later and more slowly than the one before, and leaves in its own time, so the chord forms and dissolves
+      const Tb = 60 / this.p.breath, spread = this.mood.padSpread === undefined ? 1 : this.mood.padSpread;
+      let last = 0;
       chord.forEach((rel, i) => {
         const m = base + rel, fr = this.mtof(m);
         const env = new Gain(this);
         const peak = (i === 0 ? 0.05 : 0.035) * (m > 60 ? 0.7 : 1) * (m > 72 ? 0.7 : 1);
+        const c = (BREATHE[i] || BREATHE[BREATHE.length - 1]) * (1 + (rand() * 2 - 1) * 0.15) - 1;   // 0 for the first tone (about)
+        const t0 = when + c * Tb * 0.5 * spread;
+        const att = (P.attack + rand() * 2) * (1 + c * 0.5 * spread);
+        const hold = when + dur - 1 + (c - 0.35) * Tb * 0.3 * spread, rel8 = 8 * (1 + c * 0.4 * spread);
         env.gain.setValueAtTime(0, when);
-        env.gain.linearRampToValueAtTime(peak, when + P.attack + rand() * 2);
-        env.gain.setValueAtTime(peak, when + dur - 1);
-        env.gain.linearRampToValueAtTime(0, when + dur + 8);
+        env.gain.setValueAtTime(0, t0);
+        env.gain.linearRampToValueAtTime(peak, t0 + att);
+        env.gain.setValueAtTime(peak, Math.max(t0 + att, hold));
+        env.gain.linearRampToValueAtTime(0, Math.max(t0 + att, hold) + rel8);
+        const end = Math.max(t0 + att, hold) + rel8 + 1; last = Math.max(last, end);
         const pan = new Pan(this, this.padBus, (rand() * 2 - 1) * 0.6);
         env.connect(pan);
         [-P.det, P.det].forEach((det, k) => {
@@ -867,13 +878,13 @@ function StillSynthModule(G){
           o.detune.value = det + (rand() - 0.5) * 4;
           const og = new Gain(this, P.gains[k]);
           o.connect(og).connect(env);
-          o.start(when); o.stop(when + dur + 9);
+          o.start(when); o.stop(end);
           oscs.push(o);
         });
         envs.push(env);
         this.voice(pan, when, oscs.slice(-2));
       });
-      this.pads.push({ envs, oscs, end: when + dur + 9 });
+      this.pads.push({ envs, oscs, end: last });
     }
     releasePads(seconds){
       const now = this.now;
