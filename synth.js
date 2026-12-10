@@ -37,7 +37,7 @@ function StillSynthModule(G){
   };
   const MOODS = {
     here:    { scale: ION, melody: [0, 1, 2, 4, 5], chords: HERE_CHORDS,
-               pad: 'here', drone: 'here', chordLen: 1, motion: 'here', reg: 0, density: 1, bright: 1, padSpread: 0.4 },
+               pad: 'here', drone: 'here', chordLen: 1, motion: 'here', reg: 0, density: 1, bright: 1, padSpread: 0.4, padLongRelease: true },
     dawn:    { scale: LYD, melody: [0, 1, 2, 3, 4, 6], prog: [0, 1, 5, 0, 4, 1], voicing: 'air',
                pad: 'air', drone: 'light', chordLen: 0.75, motion: 'rise', reg: 12, density: 1.35, bright: 1.8, padLevel: 1.35 },
     soulful: { scale: DOR, melody: [0, 2, 3, 4, 5, 6], prog: [0, 3, 0, 6, 2, 3],
@@ -851,40 +851,106 @@ function StillSynthModule(G){
       seeded(hash(this.seed, Math.round(when * 1000), 1), () => this._pad(chord, when, dur));
     }
     _pad(chord, when, dur){
-      const base = this.base, envs = [], oscs = [];
-      const P = PADS[this.mood.pad] || PADS.here;
+      const base = this.base, envs = [], oscs = [], tones = [];
+      const M = this.mood, P = PADS[M.pad] || PADS.here, now = this.now;
       // each tone breathes on its own cycle (AMB-1: ×1, 1.21, 1.43, 1.67…, each ±15%): it comes in a little
       // later and more slowly than the one before, and leaves in its own time, so the chord forms and dissolves
-      const Tb = 60 / this.p.breath, spread = this.mood.padSpread === undefined ? 1 : this.mood.padSpread;
+      const Tb = 60 / this.p.breath, spread = M.padSpread === undefined ? 1 : M.padSpread;
+      // voice leading: the tones the last chord shares with this one hold (no new attack); the others leave
+      const prev = (this.padTones || []).filter(t => t.end > now + 1);
+      const free = prev.slice();
       let last = 0;
       chord.forEach((rel, i) => {
         const m = base + rel, fr = this.mtof(m);
-        const env = new Gain(this);
         const peak = (i === 0 ? 0.05 : 0.035) * (m > 60 ? 0.7 : 1) * (m > 72 ? 0.7 : 1);
         const c = (BREATHE[i] || BREATHE[BREATHE.length - 1]) * (1 + (rand() * 2 - 1) * 0.15) - 1;   // 0 for the first tone (about)
         const t0 = when + c * Tb * 0.5 * spread;
         const att = (P.attack + rand() * 2) * (1 + c * 0.5 * spread);
         const hold = when + dur - 1 + (c - 0.35) * Tb * 0.3 * spread, rel8 = 8 * (1 + c * 0.4 * spread);
+        const pan0 = (rand() * 2 - 1) * 0.6, dets = [(rand() - 0.5) * 4, (rand() - 0.5) * 4];
+        const k = free.findIndex(t => t.m === m);
+        if(k >= 0){
+          // held: the envelope carries on to this chord's end (back up to its level if it had begun to leave)
+          const t = free.splice(k, 1)[0], g = t.env.gain;
+          g.cancelAndHoldAtTime(now);
+          const up = Math.max(t.peakAt, now + 2), h = Math.max(up, hold);
+          g.linearRampToValueAtTime(peak, up);
+          g.setValueAtTime(peak, h); g.linearRampToValueAtTime(0, h + rel8);
+          t.end = h + rel8 + 1; t.peak = peak; t.peakAt = up;
+          const sf = Math.ceil(t.end * this.sr - 1e-9);
+          for(const o of t.oscs) o.stopF = Math.max(o.stopF, sf);
+          envs.push(t.env); oscs.push(...t.oscs); tones.push(t);
+          last = Math.max(last, t.end);
+          return;
+        }
+        const env = new Gain(this);
         env.gain.setValueAtTime(0, when);
         env.gain.setValueAtTime(0, t0);
         env.gain.linearRampToValueAtTime(peak, t0 + att);
         env.gain.setValueAtTime(peak, Math.max(t0 + att, hold));
         env.gain.linearRampToValueAtTime(0, Math.max(t0 + att, hold) + rel8);
         const end = Math.max(t0 + att, hold) + rel8 + 1; last = Math.max(last, end);
-        const pan = new Pan(this, this.padBus, (rand() * 2 - 1) * 0.6);
+        const pan = new Pan(this, this.padBus, pan0);
         env.connect(pan);
+        const tOscs = [];
         [-P.det, P.det].forEach((det, k) => {
           const o = new Osc(this, P.types[k], fr);
-          o.detune.value = det + (rand() - 0.5) * 4;
+          o.detune.value = det + dets[k];
           const og = new Gain(this, P.gains[k]);
           o.connect(og).connect(env);
           o.start(when); o.stop(end);
-          oscs.push(o);
+          tOscs.push(o); oscs.push(o);
         });
         envs.push(env);
-        this.voice(pan, when, oscs.slice(-2));
+        this.voice(pan, when, tOscs);
+        tones.push({ m, env, oscs: tOscs, peak, peakAt: t0 + att, end });
       });
+      // the tones not shared: in most moods they fade in about two seconds while the new ones breathe in
+      // (here keeps its long, slow releases)
+      if(!M.padLongRelease){
+        free.forEach(t => {
+          const g = t.env.gain, fs = Math.max(now, when + 0.4 * P.attack);
+          g.cancelAndHoldAtTime(now);
+          const reach = t.peakAt > now, level = reach ? t.peak : g.value;
+          if(reach) g.linearRampToValueAtTime(t.peak, Math.min(t.peakAt, fs));
+          g.setValueAtTime(level, fs); g.linearRampToValueAtTime(0, fs + 1.8);
+          t.oscs.forEach(o => o.stop(fs + 2));
+          t.end = Math.min(t.end, fs + 2);
+        });
+      }
+      this.padTones = tones;
       this.pads.push({ envs, oscs, end: last });
+    }
+    // the octaves of a chord's upper tones chosen for the least movement from the last chord (AMB-1's
+    // en_voice_lead): the bass stays, unisons are avoided, every tone stays in the mood's register
+    voiceLead(chord){
+      const prev = this.lastChord, M = this.mood;
+      if(!prev || !M.prog) return chord;
+      const all = chordsFor(M);
+      let lo = Infinity, hi = -Infinity;
+      all.forEach(c => c.forEach(n => { lo = Math.min(lo, n); hi = Math.max(hi, n); }));
+      const n = chord.length, best = { cost: Infinity, v: chord };
+      const cand = chord.map((x, i) => i === 0 ? [x] : [x - 12, x, x + 12].filter(y => y > chord[0] && y >= lo && y <= hi));
+      const pick = new Array(n);
+      const cost = v => {
+        // the smallest total movement: each new tone to a different tone of the last chord where possible
+        let c = 0; const used = new Array(prev.length).fill(false);
+        const order = v.map((x, i) => i).sort((a, b) => a - b);
+        for(const i of order){
+          let bj = -1, bd = Infinity;
+          for(let j = 0; j < prev.length; j++){ const d = Math.abs(v[i] - prev[j]) + (used[j] ? 4 : 0); if(d < bd){ bd = d; bj = j; } }
+          if(bj >= 0) used[bj] = true; c += bd;
+        }
+        const s = v.slice().sort((a, b) => a - b);
+        for(let i = 1; i < s.length; i++){ if(s[i] === s[i - 1]) c += 12; else if(s[i] - s[i - 1] < 3) c += 2; }
+        return c;
+      };
+      const walk = i => {
+        if(i === n){ const c = cost(pick); if(c < best.cost){ best.cost = c; best.v = pick.slice(); } return; }
+        for(const x of cand[i].length ? cand[i] : [chord[i]]){ pick[i] = x; walk(i + 1); }
+      };
+      walk(0);
+      return best.v;
     }
     releasePads(seconds){
       const now = this.now;
@@ -892,7 +958,7 @@ function StillSynthModule(G){
         p.envs.forEach(e => { e.gain.cancelAndHoldAtTime(now); e.gain.linearRampToValueAtTime(0, now + seconds); });
         p.oscs.forEach(o => o.stop(now + seconds + 0.2));
       });
-      this.pads = [];
+      this.pads = []; this.padTones = null; this.lastChord = null;
       this.nextChordAt = now + 0.8;
     }
     // a voice: the pan at its end, alive from its first source's start to its last source's stop (+ a short ring)
@@ -1126,7 +1192,9 @@ function StillSynthModule(G){
         const dur = (14 + rand() * 4) * 6 / this.p.breath * M.chordLen;
         if(chords && M.pad){
           this.chordIndex %= chords.length;
-          this.pad(chords[this.chordIndex], this.nextChordAt, dur);
+          const chord = this.voiceLead(chords[this.chordIndex]);
+          this.lastChord = chord;
+          this.pad(chord, this.nextChordAt, dur);
           this.chordIndex = (this.chordIndex + (rand() < 0.75 || chords.length < 5 ? 1 : 2)) % chords.length;
         }
         this.pattern = null;
