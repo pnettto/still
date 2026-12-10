@@ -351,6 +351,55 @@ function StillSynthModule(G){
       this.pos = p;
     }
   }
+  // a fused modal voice: N sine partials, each a linear attack then an exponential decay (as
+  // setValueAtTime(0) · linearRamp(a) · exponentialRamp(0.0001)), an optional starting pitch glide,
+  // summed in one loop into one output. It replaces a graph of an Osc and a Gain per partial.
+  class Modal extends Source {
+    constructor(s){ super(s); this.parts = []; }
+    // freq (Hz), amp, attack (s), end of the decay (s, absolute), stop (s, absolute); glide: start multiplier, over glideT s
+    partial(freq, amp, attack, end, stop, glide, glideT){ this.parts.push({ freq, amp, attack, end, stop, glide: glide || 1, glideT: glideT || 0 }); return this; }
+    start(t){
+      super.start(t);
+      const sr = this.s.sr, f0 = t * sr;
+      let last = 0;
+      for(const p of this.parts){
+        p.f0 = f0; p.fa = (t + p.attack) * sr; p.fe = p.end * sr;
+        p.kA = Math.ceil(p.fa - 1e-9); p.kE = Math.ceil(p.fe - 1e-9);
+        p.fs = Math.max(this.startF, Math.ceil(p.stop * sr - 1e-9));
+        p.r = Math.pow(0.0001 / p.amp, 1 / (p.fe - p.fa));
+        p.e = p.amp * Math.pow(0.0001 / p.amp, (p.kA - p.fa) / (p.fe - p.fa));
+        p.inc = p.freq / sr; p.ph = 0;
+        p.gm = p.glide; p.kG = p.glide !== 1 ? Math.ceil(f0 + p.glideT * sr) : 0;
+        p.gr = p.glide !== 1 ? Math.pow(1 / p.glide, 1 / (p.glideT * sr)) : 1;
+        last = Math.max(last, p.fs);
+      }
+      this.stopF = Math.min(this.stopF, last);
+      return this;
+    }
+    process(){
+      const o = this.out; o.fill(0);
+      this.span(); const a = this.a, b = this.b; if(a >= b) return;
+      const k0 = this.s.frame, tab = SINE || (SINE = tableFor('sine', 0, 0));
+      for(let q = 0; q < this.parts.length; q++){
+        const p = this.parts[q], lim = Math.min(b, p.fs - k0);
+        let ph = p.ph, e = p.e, gm = p.gm;
+        const inc = p.inc, r = p.r, amp = p.amp, f0 = p.f0, fa = p.fa, kA = p.kA, kE = p.kE, kG = p.kG, gr = p.gr;
+        for(let i = a; i < lim; i++){
+          const k = k0 + i;
+          let env;
+          if(k < kA) env = amp * (k - f0) / (fa - f0);
+          else if(k < kE){ env = e; e *= r; }
+          else env = 0.0001;
+          const x = ph * TBL, j = x | 0, fr = x - j;
+          o[i] += (tab[j] + (tab[j + 1] - tab[j]) * fr) * env;
+          if(k < kG){ ph += inc * gm; gm *= gr; } else ph += inc;
+          if(ph >= 1) ph -= 1;
+        }
+        p.ph = ph; p.e = e; p.gm = gm;
+      }
+    }
+  }
+  let SINE = null;
   // the Web Audio biquads (Audio EQ Cookbook; lowpass Q in dB, bandpass Q linear)
   function bqCoef(type, f, Q, sr, c){
     const nyq = sr / 2, fn = Math.max(0, Math.min(1, f / nyq));
@@ -419,6 +468,7 @@ function StillSynthModule(G){
   // start two partitions in, so a stage's output is needed a whole partition after its input is complete:
   // its work (FFT, multiply-adds, inverse FFT) is spread evenly over the blocks of that partition, and no
   // block has to do a big stage's work at once (the same arithmetic, so the same sound)
+  const MAX_VOICES = 24;
   const STAGES = [[BLOCK, 0], [BLOCK * 4, BLOCK * 8], [BLOCK * 16, BLOCK * 32], [BLOCK * 64, BLOCK * 128]];
   // the steps of a stage's job, and their rough cost (in inner-loop iterations)
   const J_REV = 0, J_PASS = 1, J_SPLIT = 2, J_ZERO = 3, J_MAC = 4, J_Z = 5, J_IREV = 6, J_IPASS = 7, J_ACC = 8;
@@ -905,13 +955,7 @@ function StillSynthModule(G){
       const pan = new Pan(this, this.melBus, (rand() * 2 - 1) * 0.7);
       out.connect(pan);
       const osc = (type, f) => { const o = new Osc(this, type, f); srcs.push(o); return o; };
-      const env = (a, t0, attack, end) => {
-        const g = new Gain(this);
-        g.gain.setValueAtTime(0, t0);
-        g.gain.linearRampToValueAtTime(a, t0 + attack);
-        g.gain.exponentialRampToValueAtTime(0.0001, end);
-        return g;
-      };
+      const modal = () => { const md = new Modal(this); srcs.push(md); return md; };
       const noise = () => { const n = new BufSrc(this, this.noise); srcs.push(n); return n; };
       const thump = (freq, q, amp, len, type) => {
         const nz = noise();
@@ -928,14 +972,11 @@ function StillSynthModule(G){
         out.gain.value = 0.085 * vel;
         const warm = new Biquad(this, 'lowpass', 1800 + 900 * vel, 0.4);
         const inner = new Gain(this); inner.connect(warm).connect(out);
+        const md = modal(); md.connect(inner);
         [[1.0, 1.0, 2.6], [3.98, 0.20 * vel, 0.45], [9.85, 0.05 * vel, 0.12]].forEach(([ratio, amp, decay], i) => {
-          const o = osc('sine', fr * ratio);
-          o.frequency.setValueAtTime(fr * ratio * (i === 0 ? 1.012 : 1), when);
-          o.frequency.exponentialRampToValueAtTime(fr * ratio, when + 0.06);
-          const g = env(amp, when, 0.004, when + decay);
-          o.connect(g).connect(inner);
-          o.start(when); o.stop(when + decay + 0.1);
+          md.partial(fr * ratio, amp, 0.004, when + decay, when + decay + 0.1, i === 0 ? 1.012 : 1, 0.06);
         });
+        md.start(when);
         const nz = noise();
         const bp = new Biquad(this, 'bandpass', Math.min(fr * 2.2, 2500), 1.2);
         const ng = new Gain(this);
@@ -947,24 +988,20 @@ function StillSynthModule(G){
       }
       else if(voice === 'bowl'){
         out.gain.value = 0.05 * vel;
+        const md = modal(); md.connect(out);
         [[1, 1, 11], [2.76, 0.42, 7.5], [5.4, 0.2, 4.2], [8.93, 0.08, 2.4]].forEach(([ratio, amp, decay], i) => {
-          [-1, 1].forEach(s => {
-            const o = osc('sine', fr * ratio + s * (0.35 + i * 0.4));
-            const g = env(amp * 0.55, when, 0.006 + i * 0.002, when + decay);
-            o.connect(g).connect(out);
-            o.start(when); o.stop(when + decay + 0.1);
-          });
+          [-1, 1].forEach(s => md.partial(fr * ratio + s * (0.35 + i * 0.4), amp * 0.55, 0.006 + i * 0.002, when + decay, when + decay + 0.1));
         });
+        md.start(when);
         thump(Math.min(fr * 1.5, 900), 0.7, 0.25 * vel, 0.05, 'lowpass');
       }
       else if(voice === 'kalimba'){
         out.gain.value = 0.085 * vel;
+        const md = modal(); md.connect(out);
         [[1, 1, 2.4, 0.003], [2.0, 0.05, 0.9, 0.003], [5.95, 0.16 * vel, 0.22, 0.001]].forEach(([ratio, amp, decay, att]) => {
-          const o = osc('sine', fr * ratio);
-          const g = env(amp, when, att, when + decay);
-          o.connect(g).connect(out);
-          o.start(when); o.stop(when + decay + 0.1);
+          md.partial(fr * ratio, amp, att, when + decay, when + decay + 0.1);
         });
+        md.start(when);
         thump(Math.min(fr * 4, 4000), 2, 0.06 * vel, 0.012);
       }
       else if(voice === 'harp'){
@@ -975,13 +1012,11 @@ function StillSynthModule(G){
       }
       else if(voice === 'handpan'){
         out.gain.value = 0.075 * vel;
+        const md = modal(); md.connect(out);
         [[1, 1, 4.6, 0.008], [2.003, 0.42, 3.0, 0.006], [2.997, 0.16, 1.7, 0.005], [4.01, 0.05, 0.7, 0.004]].forEach(([ratio, amp, decay, att], i) => {
-          const o = osc('sine', fr * ratio);
-          if(i === 0){ o.frequency.setValueAtTime(fr * 1.004, when); o.frequency.exponentialRampToValueAtTime(fr, when + 0.12); }
-          const g = env(amp, when, att, when + decay);
-          o.connect(g).connect(out);
-          o.start(when); o.stop(when + decay + 0.1);
+          md.partial(fr * ratio, amp, att, when + decay, when + decay + 0.1, i === 0 ? 1.004 : 1, 0.12);
         });
+        md.start(when);
         thump(Math.min(fr * 1.2, 400), 0.8, 0.35 * vel, 0.06, 'lowpass');
       }
       else if(voice === 'flute'){
@@ -1021,7 +1056,33 @@ function StillSynthModule(G){
         nz.start(when, rand()); nz.stop(when + dur + 1.6);
       }
       this.voice(pan, when, srcs);
+      this.capVoices(out, when, srcs);
       if(this.onNote) this.onNote(when, { m, rel: m - this.base, voice, vel });
+    }
+
+    // melody notes are counted, so that at most MAX_VOICES sound at once (see capVoices)
+    capVoices(out, when, srcs){
+      let e = 0; for(const x of srcs) e = Math.max(e, x.stopF);
+      (this.melVoices || (this.melVoices = [])).push({ out, srcs, startF: Math.floor(when * this.sr), end: e, cut: false });
+    }
+    // once a block: past MAX_VOICES sounding melody notes, the oldest ones fade out over 50 ms
+    enforceCap(){
+      const list = this.melVoices; if(!list) return;
+      const k0 = this.frame, k1 = k0 + BLOCK;
+      let n = 0, on = 0;
+      for(let i = 0; i < list.length; i++){
+        const v = list[i]; if(v.end <= k0) continue;
+        list[n++] = v; if(v.startF < k1 && !v.cut) on++;
+      }
+      list.length = n;
+      while(on > MAX_VOICES){
+        let old = null;
+        for(let i = 0; i < n; i++){ const v = list[i]; if(!v.cut && v.startF < k1 && (!old || v.startF < old.startF)) old = v; }
+        const t = k0 / this.sr, g = old.out.gain;
+        g.cancelAndHoldAtTime(t); g.linearRampToValueAtTime(0, t + 0.05);
+        for(const x of old.srcs) x.stop(t + 0.06);
+        old.cut = true; old.end = Math.min(old.end, Math.ceil((t + 0.06) * this.sr)); on--;
+      }
     }
 
     // ------------------------------------------------------------ the scheduler (as in audio.js)
@@ -1279,6 +1340,7 @@ function StillSynthModule(G){
       this.blk++;
       const pb = this.padBus, tb = this.tanBus, mb = this.melBus;
       pb.L.fill(0); pb.R.fill(0); tb.L.fill(0); tb.R.fill(0); mb.L.fill(0); mb.R.fill(0);
+      this.enforceCap();
       // voices (the finished ones are dropped in place)
       const vs = this.voices; let nv = 0;
       for(let i = 0; i < vs.length; i++){
