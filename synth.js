@@ -271,7 +271,8 @@ function StillSynthModule(G){
       }
       if(this.ins){
         flat = false;
-        for(const node of this.ins){ const x = node.pull(); for(let j = 0; j < n; j++) buf[j] += x[j]; }
+        const ins = this.ins;
+        for(let q = 0; q < ins.length; q++){ const x = ins[q].pull(); for(let j = 0; j < n; j++) buf[j] += x[j]; }
       }
       this.isConst = flat;
       return buf;
@@ -285,7 +286,8 @@ function StillSynthModule(G){
     pull(){ if(this.blk !== this.s.blk){ this.blk = this.s.blk; this.process(); } return this.out; }
     sumIn(){
       const o = this.out; o.fill(0);
-      for(const n of this.ins){ const x = n.pull(); for(let i = 0; i < BLOCK; i++) o[i] += x[i]; }
+      const ins = this.ins;
+      for(let q = 0; q < ins.length; q++){ const x = ins[q].pull(); for(let i = 0; i < BLOCK; i++) o[i] += x[i]; }
       return o;
     }
   }
@@ -302,9 +304,10 @@ function StillSynthModule(G){
     constructor(s){ super(s); this.startF = Infinity; this.stopF = Infinity; }
     start(t){ this.startF = Math.max(Math.ceil(t * this.s.sr - 1e-9), this.s.frame); this.s.watch(this); return this; }
     stop(t){ this.stopF = Math.min(this.stopF, Math.max(Math.ceil(t * this.s.sr - 1e-9), this.s.frame)); }
+    // the frames of this block where the source plays: [this.a, this.b)
     span(){
       const k0 = this.s.frame;
-      return [Math.max(0, Math.min(BLOCK, this.startF - k0)), Math.max(0, Math.min(BLOCK, this.stopF - k0))];
+      this.a = Math.max(0, Math.min(BLOCK, this.startF - k0)); this.b = Math.max(0, Math.min(BLOCK, this.stopF - k0));
     }
   }
   class Osc extends Source {
@@ -314,7 +317,7 @@ function StillSynthModule(G){
     }
     process(){
       const o = this.out; o.fill(0);
-      const [a, b] = this.span(); if(a >= b){ this.frequency.process(); return; }
+      this.span(); const a = this.a, b = this.b; if(a >= b){ this.frequency.process(); return; }
       const f = this.frequency.process(), sr = this.s.sr, dm = Math.pow(2, this.detune.value / 1200);
       const tab = tableFor(this.type, f[a] * dm, sr);
       let ph = this.phase;
@@ -332,7 +335,7 @@ function StillSynthModule(G){
     start(t, offset){ super.start(t); this.pos = (offset || 0) * this.s.sr + Math.max(0, this.startF - t * this.s.sr) * this.rate; if(this.pos >= this.data.length) this.pos = this.loop ? this.pos % this.data.length : this.data.length; return this; }
     process(){
       const o = this.out; o.fill(0);
-      const [a, b] = this.span(); if(a >= b) return;
+      this.span(); const a = this.a, b = this.b; if(a >= b) return;
       const d = this.data, L = d.length, r = this.rate;
       let p = this.pos;
       for(let i = a; i < b; i++){
@@ -424,7 +427,8 @@ function StillSynthModule(G){
         if(D >= maxLen) return;
         const N = 2 * P, H = P + 1, plan = fftPlan(N);
         const st = { P, D, N, H, plan, fill: 0, xL: new Float64Array(N), xR: new Float64Array(N),
-          re: new Float64Array(N), im: new Float64Array(N), fdl: [], head: 0, parts: Math.ceil((Math.min(end, maxLen) - D) / P) };
+          re: new Float64Array(N), im: new Float64Array(N), fdl: [], head: 0, parts: Math.ceil((Math.min(end, maxLen) - D) / P),
+          yLr: new Float64Array(H), yLi: new Float64Array(H), yRr: new Float64Array(H), yRi: new Float64Array(H) };   // scratch, reused
         for(let q = 0; q < st.parts; q++) st.fdl.push({ L: [new Float64Array(H), new Float64Array(H)], R: [new Float64Array(H), new Float64Array(H)] });
         // each room's partitions, as spectra
         st.h = this.rooms.map(room => {
@@ -448,7 +452,8 @@ function StillSynthModule(G){
     // in: one block of the bus (L, R); out: per room [L, R] blocks
     process(inL, inR, outs){
       const B = BLOCK;
-      for(const st of this.stages){
+      for(let s = 0; s < this.stages.length; s++){
+        const st = this.stages[s];
         // append to the stage's input (the second half of its window)
         for(let i = 0; i < B; i++){ st.xL[st.P + st.fill + i] = inL[i]; st.xR[st.P + st.fill + i] = inR[i]; }
         st.fill += B;
@@ -462,9 +467,10 @@ function StillSynthModule(G){
         splitSpec(re, im, N, slot.L, slot.R);
         // slide the window
         st.xL.copyWithin(0, P); st.xR.copyWithin(0, P);
-        this.rooms.forEach((room, r) => {
-          if(!room.on) return;
-          const yLr = new Float64Array(H), yLi = new Float64Array(H), yRr = new Float64Array(H), yRi = new Float64Array(H);
+        for(let r = 0; r < this.rooms.length; r++){
+          if(!this.rooms[r].on) continue;
+          const yLr = st.yLr, yLi = st.yLi, yRr = st.yRr, yRi = st.yRi;
+          yLr.fill(0); yLi.fill(0); yRr.fill(0); yRi.fill(0);
           let any = false;
           for(let q = 0; q < st.parts; q++){
             const h = st.h[r][q]; if(!h) continue; any = true;
@@ -476,7 +482,7 @@ function StillSynthModule(G){
               yRr[k] += xRr[k] * hRr[k] - xRi[k] * hRi[k]; yRi[k] += xRr[k] * hRi[k] + xRi[k] * hRr[k];
             }
           }
-          if(!any) return;
+          if(!any) continue;
           // Z = YL + i·YR (full spectrum), inverse → real part left, imaginary part right
           re[0] = yLr[0] - yRi[0]; im[0] = yLi[0] + yRr[0];
           for(let k = 1; k < H; k++){
@@ -489,17 +495,17 @@ function StillSynthModule(G){
             const j = (start + i) % ring;
             acc[0][j] += re[P + i] / N; acc[1][j] += im[P + i] / N;
           }
-        });
+        }
       }
       // the current block of each room
-      this.rooms.forEach((room, r) => {
+      for(let r = 0; r < this.rooms.length; r++){
         const acc = this.acc[r], o = outs[r], ring = this.ringN;
         for(let i = 0; i < B; i++){
           const j = (this.pos + i) % ring;
           o[0][i] = acc[0][j]; o[1][i] = acc[1][j];
           acc[0][j] = 0; acc[1][j] = 0;
         }
-      });
+      }
       this.pos = (this.pos + B) % this.ringN;
     }
   }
@@ -1224,16 +1230,17 @@ function StillSynthModule(G){
       while(this.nextTick < t1){ this.tick(this.nextTick); this.nextTick = Math.round(this.nextTick * 5 + 1) / 5; }
       this.blk++;
       const pb = this.padBus, tb = this.tanBus, mb = this.melBus;
-      for(const bus of [pb, tb, mb]){ bus.L.fill(0); bus.R.fill(0); }
-      // voices
-      const live = [];
-      for(const v of this.voices){
-        if(v.startF >= k0 + BLOCK){ live.push(v); continue; }
+      pb.L.fill(0); pb.R.fill(0); tb.L.fill(0); tb.R.fill(0); mb.L.fill(0); mb.R.fill(0);
+      // voices (the finished ones are dropped in place)
+      const vs = this.voices; let nv = 0;
+      for(let i = 0; i < vs.length; i++){
+        const v = vs[i];
+        if(v.startF >= k0 + BLOCK){ vs[nv++] = v; continue; }
         v.pan.mix();
-        let end = 0; for(const s of v.srcs) end = Math.max(end, s.stopF);
-        if(end + 0.05 * sr > k0 + BLOCK) live.push(v);
+        let end = 0; for(let j = 0; j < v.srcs.length; j++) end = Math.max(end, v.srcs[j].stopF);
+        if(end + 0.05 * sr > k0 + BLOCK) vs[nv++] = v;
       }
-      this.voices = live;
+      vs.length = nv;
       // filters on the stereo buses
       const bf = this.breathFilter(k0);
       this.padFilter.run(pb.L, pb.L, 0, bf, false); this.padFilter.run(pb.R, pb.R, 1, bf, false);
@@ -1259,7 +1266,7 @@ function StillSynthModule(G){
         for(let i = 0; i < BLOCK; i++){ rL[i] = bL[i] + NAT_SEND * nL[i]; rR[i] = bR[i] + NAT_SEND * nR[i]; }
       }
       this.rooms.process(rL, rR, this.roomOut);
-      const [hL, hR] = this.roomOut[0], [vL, vR] = this.roomOut[1];
+      const hL = this.roomOut[0][0], hR = this.roomOut[0][1], vL = this.roomOut[1][0], vR = this.roomOut[1][1];
       const hw = this.hallWet.process(), vw = this.vastWet.process(), dw = this.dry.process(), ms = this.master.process();
       const oL = this.mL, oR = this.mR;
       for(let i = 0; i < BLOCK; i++){

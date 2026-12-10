@@ -75,12 +75,16 @@
               break;
             }
             this.starved = false; this.played = true;
-            const c = this.cur;
-            this.port.postMessage({ f: c.f, time: currentTime + i / sampleRate, phase: c.phase, breath: c.breath, load: c.load, worst: c.worst, slow: c.slow });
+            const c = this.cur, t = currentTime + i / sampleRate;
+            // where the music is, for the page (at most ~30 times a second; it extrapolates in between)
+            if(!(t - this.sentAt < 1 / 30)){
+              this.sentAt = t;
+              this.port.postMessage({ f: c.f, time: t, phase: c.phase, breath: c.breath, load: c.load, worst: c.worst, slow: c.slow });
+            }
           }
-          const c = this.cur, n = Math.min(L.length - i, c.L.length - this.pos);
-          L.set(c.L.subarray(this.pos, this.pos + n), i);
-          R.set(c.R.subarray(this.pos, this.pos + n), i);
+          // copy with an index loop: no views made per quantum, nothing for the audio thread's garbage collector
+          const c = this.cur, cL = c.L, cR = c.R, n = Math.min(L.length - i, cL.length - this.pos);
+          for(let k = 0, p = this.pos; k < n; k++, p++){ L[i + k] = cL[p]; R[i + k] = cR[p]; }
           i += n; this.pos += n;
           if(this.pos >= c.L.length){ this.wp.postMessage({ chunk: { L: c.L, R: c.R } }, [c.L.buffer, c.R.buffer]); this.cur = null; }
         }
