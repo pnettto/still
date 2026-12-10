@@ -105,7 +105,7 @@
     constructor(p){
       this.p = Object.assign({}, p);
       this.ctx = null; this.onNote = null; this.paused = false;
-      this.report = null; this.depth = MOBILE ? 16 : 6;
+      this.report = null; this.depth = MOBILE ? 6 : 4;     // chunks kept ready (grows after an underrun)
     }
     volumeGain(){ return Math.pow(this.p.volume / 0.8, 2); }
 

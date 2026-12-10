@@ -112,24 +112,28 @@ function StillSynthModule(G){
     for(let i = 0; i < N / 2; i++){ cos[i] = Math.cos(2 * Math.PI * i / N); sin[i] = Math.sin(2 * Math.PI * i / N); }
     return FFTS[N] = { N, rev, cos, sin };
   }
-  // inverse: sign +1 (no scaling)
+  // inverse: sign +1 (no scaling). In parts (the bit reversal, then one pass per size), so the rooms can spread it over blocks
   function fft(plan, re, im, inverse){
-    const { N, rev, cos, sin } = plan;
+    fftRev(plan, re, im);
+    for(let size = 2; size <= plan.N; size <<= 1) fftPass(plan, re, im, inverse, size);
+  }
+  function fftRev(plan, re, im){
+    const { N, rev } = plan;
     for(let i = 0; i < N; i++){
       const j = rev[i];
       if(j > i){ let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
     }
-    const s = inverse ? 1 : -1;
-    for(let size = 2; size <= N; size <<= 1){
-      const half = size >> 1, step = N / size;
-      for(let i = 0; i < N; i += size){
-        for(let j = 0, k = 0; j < half; j++, k += step){
-          const wr = cos[k], wi = s * sin[k];
-          const a = i + j, b = a + half;
-          const xr = re[b] * wr - im[b] * wi, xi = re[b] * wi + im[b] * wr;
-          re[b] = re[a] - xr; im[b] = im[a] - xi;
-          re[a] += xr; im[a] += xi;
-        }
+  }
+  function fftPass(plan, re, im, inverse, size){
+    const { N, cos, sin } = plan;
+    const s = inverse ? 1 : -1, half = size >> 1, step = N / size;
+    for(let i = 0; i < N; i += size){
+      for(let j = 0, k = 0; j < half; j++, k += step){
+        const wr = cos[k], wi = s * sin[k];
+        const a = i + j, b = a + half;
+        const xr = re[b] * wr - im[b] * wi, xi = re[b] * wi + im[b] * wr;
+        re[b] = re[a] - xr; im[b] = im[a] - xi;
+        re[a] += xr; im[a] += xi;
       }
     }
   }
@@ -411,9 +415,13 @@ function StillSynthModule(G){
     p = Math.sqrt(p / n); if(!isFinite(p) || p < 0.000125) p = 0.000125;
     return 1 / p * Math.pow(10, -58 / 20) * 44100 / sr;
   }
-  // stages: [partition size, first IR frame]; each stage starts at least one partition into the IR,
-  // so its output is always needed later than its input is complete
-  const STAGES = [[BLOCK, 0], [BLOCK * 8, BLOCK * 8], [BLOCK * 64, BLOCK * 64]];
+  // stages: [partition size P, first IR frame D]. The first stage's output is needed at once. The others
+  // start two partitions in, so a stage's output is needed a whole partition after its input is complete:
+  // its work (FFT, multiply-adds, inverse FFT) is spread evenly over the blocks of that partition, and no
+  // block has to do a big stage's work at once (the same arithmetic, so the same sound)
+  const STAGES = [[BLOCK, 0], [BLOCK * 4, BLOCK * 8], [BLOCK * 16, BLOCK * 32], [BLOCK * 64, BLOCK * 128]];
+  // the steps of a stage's job, and their rough cost (in inner-loop iterations)
+  const J_REV = 0, J_PASS = 1, J_SPLIT = 2, J_ZERO = 3, J_MAC = 4, J_Z = 5, J_IREV = 6, J_IPASS = 7, J_ACC = 8;
   class Rooms {
     constructor(irs, sr){   // irs: [[L, R], ...]: one stereo impulse per room
       this.rooms = irs.map(ir => {
@@ -428,7 +436,9 @@ function StillSynthModule(G){
         const N = 2 * P, H = P + 1, plan = fftPlan(N);
         const st = { P, D, N, H, plan, fill: 0, xL: new Float64Array(N), xR: new Float64Array(N),
           re: new Float64Array(N), im: new Float64Array(N), fdl: [], head: 0, parts: Math.ceil((Math.min(end, maxLen) - D) / P),
-          yLr: new Float64Array(H), yLi: new Float64Array(H), yRr: new Float64Array(H), yRi: new Float64Array(H) };   // scratch, reused
+          yLr: new Float64Array(H), yLi: new Float64Array(H), yRr: new Float64Array(H), yRi: new Float64Array(H),   // scratch, reused
+          on: new Uint8Array(this.rooms.length), start: 0,
+          slices: Math.min(P, BLOCK - P + D) / BLOCK, left: 0, step: 0, done: 0 };   // blocks to spread a job over
         for(let q = 0; q < st.parts; q++) st.fdl.push({ L: [new Float64Array(H), new Float64Array(H)], R: [new Float64Array(H), new Float64Array(H)] });
         // each room's partitions, as spectra
         st.h = this.rooms.map(room => {
@@ -442,6 +452,21 @@ function StillSynthModule(G){
           }
           return out;
         });
+        // the job, as a list of steps: [op, room, arg, cost]
+        const ops = [], add = (op, r, arg, cost) => ops.push([op, r, arg, cost]);
+        add(J_REV, 0, 0, N / 2);
+        for(let size = 2; size <= N; size <<= 1) add(J_PASS, 0, size, N / 2);
+        add(J_SPLIT, 0, 0, 1.5 * H);
+        this.rooms.forEach((room, r) => {
+          if(!st.h[r].some(h => h)) return;
+          add(J_ZERO, r, 0, H / 2);
+          for(let q = 0; q < st.parts; q++) if(st.h[r][q]) add(J_MAC, r, q, 3 * H);
+          add(J_Z, r, 0, 1.5 * H);
+          add(J_IREV, r, 0, N / 2);
+          for(let size = 2; size <= N; size <<= 1) add(J_IPASS, r, size, N / 2);
+          add(J_ACC, r, 0, 1.5 * P);
+        });
+        st.ops = ops; st.total = ops.reduce((s, o) => s + o[3], 0); st.step = ops.length;
         this.stages.push(st);
       });
       // output accumulators (per room, stereo), a ring longer than the longest look-ahead
@@ -454,59 +479,82 @@ function StillSynthModule(G){
       const B = BLOCK;
       for(let s = 0; s < this.stages.length; s++){
         const st = this.stages[s];
+        // a share of the running job, so that it is done by the time it is needed
+        if(st.step < st.ops.length) this.work(st);
         // append to the stage's input (the second half of its window)
         for(let i = 0; i < B; i++){ st.xL[st.P + st.fill + i] = inL[i]; st.xR[st.P + st.fill + i] = inR[i]; }
         st.fill += B;
         if(st.fill < st.P) continue;
         st.fill = 0;
-        const { N, H, P, plan, re, im } = st;
-        re.set(st.xL); im.set(st.xR);
-        fft(plan, re, im, false);
-        st.head = (st.head + st.parts - 1) % st.parts;
-        const slot = st.fdl[st.head];
-        splitSpec(re, im, N, slot.L, slot.R);
-        // slide the window
-        st.xL.copyWithin(0, P); st.xR.copyWithin(0, P);
-        for(let r = 0; r < this.rooms.length; r++){
-          if(!this.rooms[r].on) continue;
-          const yLr = st.yLr, yLi = st.yLi, yRr = st.yRr, yRi = st.yRi;
-          yLr.fill(0); yLi.fill(0); yRr.fill(0); yRi.fill(0);
-          let any = false;
-          for(let q = 0; q < st.parts; q++){
-            const h = st.h[r][q]; if(!h) continue; any = true;
-            const x = st.fdl[(st.head + q) % st.parts];
-            const xLr = x.L[0], xLi = x.L[1], xRr = x.R[0], xRi = x.R[1];
-            const hLr = h.L[0], hLi = h.L[1], hRr = h.R[0], hRi = h.R[1];
-            for(let k = 0; k < H; k++){
-              yLr[k] += xLr[k] * hLr[k] - xLi[k] * hLi[k]; yLi[k] += xLr[k] * hLi[k] + xLi[k] * hLr[k];
-              yRr[k] += xRr[k] * hRr[k] - xRi[k] * hRi[k]; yRi[k] += xRr[k] * hRi[k] + xRi[k] * hRr[k];
-            }
-          }
-          if(!any) continue;
-          // Z = YL + i·YR (full spectrum), inverse → real part left, imaginary part right
-          re[0] = yLr[0] - yRi[0]; im[0] = yLi[0] + yRr[0];
-          for(let k = 1; k < H; k++){
-            re[k] = yLr[k] - yRi[k]; im[k] = yLi[k] + yRr[k];
-            if(k < N - k){ re[N - k] = yLr[k] + yRi[k]; im[N - k] = -yLi[k] + yRr[k]; }
-          }
-          fft(plan, re, im, true);
-          const acc = this.acc[r], ring = this.ringN, start = this.pos + B - P + st.D;   // first output frame (relative)
-          for(let i = 0; i < P; i++){
-            const j = (start + i) % ring;
-            acc[0][j] += re[P + i] / N; acc[1][j] += im[P + i] / N;
-          }
-        }
+        // the input is complete: a new job, on a copy of the window
+        st.re.set(st.xL); st.im.set(st.xR);
+        st.xL.copyWithin(0, st.P); st.xR.copyWithin(0, st.P);
+        for(let r = 0; r < this.rooms.length; r++) st.on[r] = this.rooms[r].on ? 1 : 0;
+        st.start = this.pos + B - st.P + st.D;    // its first output frame (relative)
+        st.step = 0; st.done = 0; st.left = st.slices;
+        if(st.slices === 0) this.work(st);       // needed in this very block
       }
       // the current block of each room
       for(let r = 0; r < this.rooms.length; r++){
-        const acc = this.acc[r], o = outs[r], ring = this.ringN;
-        for(let i = 0; i < B; i++){
-          const j = (this.pos + i) % ring;
-          o[0][i] = acc[0][j]; o[1][i] = acc[1][j];
-          acc[0][j] = 0; acc[1][j] = 0;
-        }
+        // (pos is a multiple of the block, and the ring of blocks: the block never wraps)
+        const aL = this.acc[r][0], aR = this.acc[r][1], oL = outs[r][0], oR = outs[r][1], p = this.pos;
+        for(let i = 0; i < B; i++){ oL[i] = aL[p + i]; oR[i] = aR[p + i]; }
+        aL.fill(0, p, p + B); aR.fill(0, p, p + B);
       }
       this.pos = (this.pos + B) % this.ringN;
+    }
+    // run the job's steps until its share for this block is done (all of them in its last block)
+    work(st){
+      const ops = st.ops, target = st.left <= 1 ? Infinity : st.total * (st.slices - st.left + 1) / st.slices;
+      st.left--;
+      while(st.step < ops.length && st.done < target){
+        const op = ops[st.step++], r = op[1];
+        st.done += op[3];
+        const kind = op[0];
+        if(kind === J_PASS) fftPass(st.plan, st.re, st.im, false, op[2]);
+        else if(kind === J_MAC){ if(st.on[r]) this.mac(st, r, op[2]); }
+        else if(kind === J_REV) fftRev(st.plan, st.re, st.im);
+        else if(kind === J_SPLIT){
+          st.head = (st.head + st.parts - 1) % st.parts;
+          const slot = st.fdl[st.head];
+          splitSpec(st.re, st.im, st.N, slot.L, slot.R);
+        }
+        else if(!st.on[r]) continue;
+        else if(kind === J_IPASS) fftPass(st.plan, st.re, st.im, true, op[2]);
+        else if(kind === J_ZERO){ st.yLr.fill(0); st.yLi.fill(0); st.yRr.fill(0); st.yRi.fill(0); }
+        else if(kind === J_Z) this.toZ(st);
+        else if(kind === J_IREV) fftRev(st.plan, st.re, st.im);
+        else if(kind === J_ACC) this.accumulate(st, r);
+      }
+    }
+    // the spectra: input partition q (counted back from the newest) × room r's partition q, summed
+    mac(st, r, q){
+      const H = st.H, h = st.h[r][q], x = st.fdl[(st.head + q) % st.parts];
+      const yLr = st.yLr, yLi = st.yLi, yRr = st.yRr, yRi = st.yRi;
+      const xLr = x.L[0], xLi = x.L[1], xRr = x.R[0], xRi = x.R[1];
+      const hLr = h.L[0], hLi = h.L[1], hRr = h.R[0], hRi = h.R[1];
+      for(let k = 0; k < H; k++){
+        yLr[k] += xLr[k] * hLr[k] - xLi[k] * hLi[k]; yLi[k] += xLr[k] * hLi[k] + xLi[k] * hLr[k];
+        yRr[k] += xRr[k] * hRr[k] - xRi[k] * hRi[k]; yRi[k] += xRr[k] * hRi[k] + xRi[k] * hRr[k];
+      }
+    }
+    // Z = YL + i·YR (full spectrum), inverse → real part left, imaginary part right
+    toZ(st){
+      const N = st.N, H = st.H, re = st.re, im = st.im, yLr = st.yLr, yLi = st.yLi, yRr = st.yRr, yRi = st.yRi;
+      re[0] = yLr[0] - yRi[0]; im[0] = yLi[0] + yRr[0];
+      for(let k = 1; k < H; k++){
+        re[k] = yLr[k] - yRi[k]; im[k] = yLi[k] + yRr[k];
+        if(k < N - k){ re[N - k] = yLr[k] + yRi[k]; im[N - k] = -yLi[k] + yRr[k]; }
+      }
+    }
+    accumulate(st, r){
+      // (× 1/N is exact: N is a power of two)
+      const P = st.P, g = 1 / st.N, re = st.re, im = st.im, aL = this.acc[r][0], aR = this.acc[r][1], ring = this.ringN;
+      let j = st.start % ring;
+      for(let i = 0; i < P; i++){
+        aL[j] += re[P + i] * g; aR[j] += im[P + i] * g;
+        if(++j === ring) j = 0;
+      }
     }
   }
   // split the FFT of (a + i·b), a and b real, into the half spectra of a and of b
