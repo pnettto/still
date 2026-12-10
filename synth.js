@@ -37,7 +37,7 @@ function StillSynthModule(G){
   };
   const MOODS = {
     here:    { scale: ION, melody: [0, 1, 2, 4, 5], chords: HERE_CHORDS,
-               pad: 'here', drone: 'here', chordLen: 1, motion: 'here', reg: 0, density: 1, bright: 1, padSpread: 0.4, padLongRelease: true },
+               pad: 'here', drone: 'here', chordLen: 1, motion: 'here', reg: 0, density: 1, bright: 1, padSpread: 0.4, padLongRelease: true, arcDepth: 0.5 },
     dawn:    { scale: LYD, melody: [0, 1, 2, 3, 4, 6], prog: [0, 1, 5, 0, 4, 1], voicing: 'air',
                pad: 'air', drone: 'light', chordLen: 0.75, motion: 'rise', reg: 12, density: 1.35, bright: 1.8, padLevel: 1.35 },
     soulful: { scale: DOR, melody: [0, 2, 3, 4, 5, 6], prog: [0, 3, 0, 6, 2, 3],
@@ -314,15 +314,20 @@ function StillSynthModule(G){
       this.a = Math.max(0, Math.min(BLOCK, this.startF - k0)); this.b = Math.max(0, Math.min(BLOCK, this.stopF - k0));
     }
   }
+  // a constant (a slowly gliding value), as a node, to modulate a param
+  class Const extends Node {
+    constructor(s, v){ super(s); this.offset = new Param(s, v || 0); }
+    process(){ const o = this.out, v = this.offset.process(); for(let i = 0; i < BLOCK; i++) o[i] = v[i]; }
+  }
   class Osc extends Source {
     constructor(s, type, freq){
       super(s); this.type = type || 'sine'; this.frequency = new Param(s, freq || 440); this.detune = { value: 0 };
-      this.phase = 0;
+      this.phase = 0; this.drift = null;   // drift: an optional shared { cents } wander
     }
     process(){
       const o = this.out; o.fill(0);
       this.span(); const a = this.a, b = this.b; if(a >= b){ this.frequency.process(); return; }
-      const f = this.frequency.process(), sr = this.s.sr, dm = Math.pow(2, this.detune.value / 1200);
+      const f = this.frequency.process(), sr = this.s.sr, dm = Math.pow(2, (this.detune.value + (this.drift ? this.drift.cents : 0)) / 1200);
       const tab = tableFor(this.type, f[a] * dm, sr);
       let ph = this.phase;
       for(let i = a; i < b; i++){
@@ -755,6 +760,10 @@ function StillSynthModule(G){
     watch(src){ this.sources.push(src); }
 
     build(){
+      // the arc: a slow tide between sparse (-1) and full (+1); and the slow random modulators
+      this.modRand = mulberry(hash(this.seed, 77));
+      this.arc = 0; this.arcTarget = 0; this.nextArcAt = 0;
+      this.padDrift = { cents: 0, target: 0, tc: 10, next: 0 };
       const prevRng = RNG; RNG = mulberry(this.seed);       // the rooms and the noise: the same draws as audio.js's export
       const hall = this.impulse(9, 2.6), vast = this.impulse(16, 2.2);
       const len = this.sr * 2;
@@ -779,6 +788,30 @@ function StillSynthModule(G){
       this.nextBellAt = (this.p.bells || 0) * 60;
       this.nextTick = 0;
     }
+    // called with every tick of the score (0.2 s): the arc, the drone's glides, the pads' wander
+    modulate(now){
+      const r = this.modRand, dt = 0.2;
+      if(now >= this.nextArcAt){
+        // a new target every 50-150 s, pushed away from the middle
+        const x = r() * 2 - 1;
+        this.arcTarget = Math.sign(x) * Math.pow(Math.abs(x), 0.5);
+        this.nextArcAt = now + 50 + r() * 100;
+      }
+      this.arc += (this.arcTarget - this.arc) * (1 - Math.exp(-dt / 35));
+      this.droneVoices.forEach(v => {
+        if(now < v.next) return;
+        const T = 7 + r() * 33;
+        v.drift.offset.setTargetAtTime((r() * 2 - 1) * 0.15, now, T / 3);
+        v.next = now + T;
+      });
+      const d = this.padDrift;
+      if(now >= d.next){ const T = 7 + r() * 33; d.target = (r() * 2 - 1) * 5; d.tc = T / 3; d.next = now + T; }
+      d.cents += (d.target - d.cents) * (1 - Math.exp(-dt / d.tc));
+      // the hall breathes with the arc (a little drier when full)
+      if(Math.round(now * 5) % 5 === 0 && this.hallBase !== undefined) this.hallWet.setTargetAtTime(this.hallBase * (1 - 0.2 * this.arcAmt()), now, 1.5);
+    }
+    // the arc as it acts: gentle, and gentler still in *here*
+    arcAmt(){ return this.arc * (this.mood.arcDepth === undefined ? 1 : this.mood.arcDepth); }
 
     impulse(seconds, decay){
       const rate = this.sr, len = Math.floor(rate * seconds), out = [];
@@ -813,12 +846,12 @@ function StillSynthModule(G){
       this.droneVoices = this.droneSpec().map(([m, gain], i) => {
         const o = new Osc(this, i === 0 ? 'sine' : 'triangle', this.mtof(m)); o.detune.value = [0, 3, -4, 2][i];
         const og = new Gain(this, gain);
-        const lfo = new Osc(this, 'sine', 0.03 + i * 0.011);
-        const lg = new Gain(this, 0.15);
-        lfo.connect(lg).connect(og.gain);
+        // a slow random glide on its level (it was a sine LFO): a new target every 7-40 s, eased
+        const drift = new Const(this, 0);
+        drift.connect(og.gain);
         o.connect(og).connect(g);
-        o.start(0); lfo.start(0);
-        return { o, og };
+        o.start(0);
+        return { o, og, drift, next: 0 };
       });
       // the overtones of the lowest voice: phone speakers can't play the drone's fundamental, but the
       // ear hears it in its overtones; through headphones they only add a little body
@@ -895,7 +928,7 @@ function StillSynthModule(G){
         const tOscs = [];
         [-P.det, P.det].forEach((det, k) => {
           const o = new Osc(this, P.types[k], fr);
-          o.detune.value = det + dets[k];
+          o.detune.value = det + dets[k]; o.drift = this.padDrift;   // a little tape-like wander, shared
           const og = new Gain(this, P.gains[k]);
           o.connect(og).connect(env);
           o.start(when); o.stop(end);
@@ -1173,6 +1206,7 @@ function StillSynthModule(G){
       });
     }
     tick(now){
+      this.modulate(now);
       const prev = RNG; RNG = this.rand;
       try { this._tick(now); } finally { RNG = prev; }
     }
@@ -1294,7 +1328,7 @@ function StillSynthModule(G){
         if(r < fig + 0.25) this.note(voice, pick(notes), t + step * rnd(1.2, 3.6), vel());
       }
 
-      let gap = (4 + rand() * 9) * Math.pow(4, (0.5 - d) * 2) / M.density;
+      let gap = (4 + rand() * 9) * Math.pow(4, (0.5 - d) * 2) / M.density * (1 - 0.4 * this.arcAmt());
       if(V.slow) gap = Math.max(gap * 1.25, 3);
       if(M.motion === 'phrase' || M.motion === 'raga') gap *= 1.3;
       this.nextNoteAt += gap;
@@ -1302,7 +1336,7 @@ function StillSynthModule(G){
 
     breathFreq(b){
       const L = Math.pow(2, (this.p.light - 0.5) * 3.2) * this.mood.bright;
-      return Math.min(this.sr * 0.45, 14000, (450 + 1100 * b * b) * L);
+      return Math.min(this.sr * 0.45, 14000, (450 + 1100 * b * b) * L * Math.pow(2, 0.3 * this.arcAmt()));
     }
 
     // ------------------------------------------------------------ parameters (as in audio.js)
@@ -1391,7 +1425,8 @@ function StillSynthModule(G){
       const vast = Math.max(0, s - 0.5) * 2 * 0.75;
       const dry = 1 - Math.max(0, s - 0.5) * 1.2;
       const set = (g, v) => instant ? (g.value = v) : g.setTargetAtTime(v, this.now, 0.8);
-      set(this.hallWet, hall); set(this.vastWet, vast); set(this.dry, dry);
+      this.hallBase = hall;
+      set(this.hallWet, hall * (1 - 0.2 * this.arcAmt())); set(this.vastWet, vast); set(this.dry, dry);
       // the long room is costly; only feed it while it can be heard (it keeps ringing out after)
       if(vast > 0){ this.vastOn = true; this.rooms.rooms[1].on = true; this.vastOffAt = Infinity; }
       else if(this.vastOn !== false) this.vastOffAt = this.now + (instant ? 0 : 6) + 16;
