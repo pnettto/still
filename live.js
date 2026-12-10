@@ -18,11 +18,17 @@
       const f = synth.frame, phase = synth.breathPhase, breath = synth.p.breath;
       const t0 = performance.now();
       synth.render(L, R, CHUNK_);
-      load = load * 0.95 + 0.05 * (performance.now() - t0) / (CHUNK_ / synth.sr * 1000);
+      const t1 = performance.now(), ms = t1 - t0, budget = CHUNK_ / synth.sr * 1000;
+      load = load * 0.95 + 0.05 * ms / budget;
+      // the worst chunk over the last second (the average hides the spikes), and how many ran slower than real time
+      if(t1 - worstAt > 1000){ worstPrev = worstCur; worstCur = 0; worstAt = t1; }
+      if(ms > worstCur) worstCur = ms;
+      if(ms > budget) slow++;
+      const worst = Math.max(worstCur, worstPrev);
       inFlight++;
-      port.postMessage({ L, R, f, phase, breath, load }, [L.buffer, R.buffer]);
+      port.postMessage({ L, R, f, phase, breath, load, worst, slow }, [L.buffer, R.buffer]);
     };
-    let load = 0;
+    let load = 0, worstCur = 0, worstPrev = 0, worstAt = 0, slow = 0;
     self.onmessage = e => {
       const m = e.data;
       if(m.type === 'init'){
@@ -70,7 +76,7 @@
             }
             this.starved = false; this.played = true;
             const c = this.cur;
-            this.port.postMessage({ f: c.f, time: currentTime + i / sampleRate, phase: c.phase, breath: c.breath, load: c.load });
+            this.port.postMessage({ f: c.f, time: currentTime + i / sampleRate, phase: c.phase, breath: c.breath, load: c.load, worst: c.worst, slow: c.slow });
           }
           const c = this.cur, n = Math.min(L.length - i, c.L.length - this.pos);
           L.set(c.L.subarray(this.pos, this.pos + n), i);
