@@ -49,7 +49,7 @@ function StillSynthModule(G){
     raga:    { scale: BHAIRAV, melody: [0, 1, 2, 3, 4, 5, 6], chords: null,
                pad: null, drone: 'tanpura', chordLen: 1, motion: 'raga', reg: 0, density: 0.9, bright: 1 },
     deep:    { scale: AEO, melody: [0, 2, 3, 4, 6], prog: [0, 5, 3, 0, 6], voicing: 'open',
-               pad: 'dark', drone: 'sub', chordLen: 2, motion: 'here', reg: -12, density: 0.45, bright: 0.45 },
+               pad: 'dark', drone: 'sub', chordLen: 2, motion: 'loops', reg: -12, density: 0.45, bright: 0.45 },
   };
   const deg = (scale, d) => scale[((d % 7) + 7) % 7] + 12 * Math.floor(d / 7);
   function chordOn(scale, r, voicing){
@@ -1253,6 +1253,8 @@ function StillSynthModule(G){
       const d = this.p.melody, voice = this.p.voice, V = VOICES[voice] || VOICES.wood;
       const vel = () => 0.75 + rand() * 0.25;
 
+      if(M.motion === 'loops'){ this.loopTick(now, d, voice, V); return; }
+
       if(M.motion === 'ostinato'){
         if(now + 0.5 >= this.nextBeatAt){
           const beat = 60 / this.p.breath / 8 * (V.slow ? 2 : 1);
@@ -1334,6 +1336,48 @@ function StillSynthModule(G){
       this.nextNoteAt += gap;
     }
 
+    // loops of unequal length (Music for Airports, AMB-1): 13, 17, 23 and 29 steps of a quarter breath,
+    // each holding a few notes, drifting against each other so the music never quite repeats. At the end
+    // of each pass a loop may gain, lose or move a note, or sit the next pass out; how full they are
+    // follows the melody slider. Notes land up to 60 ms late, as from a human hand.
+    loopTick(now, d, voice, V){
+      if(this.nextLoopAt === undefined) this.nextLoopAt = Math.max(now + 0.3, this.nextNoteAt);
+      if(this.nextLoopAt < now - 1) this.nextLoopAt = now + 0.3;
+      if(now + 0.5 < this.nextLoopAt) return;
+      const t = this.nextLoopAt, notes = this.melodyNotes(), N = notes.length;
+      const want = 0.4 + 2.4 * d;                     // notes a loop holds, on average
+      const fresh = () => {
+        const k = 1 + Math.floor(rand() * Math.min(4, Math.max(1, want)));
+        const m = new Map();
+        for(let j = 0; j < k; j++) m.set(Math.floor(rand() * 13), Math.floor(rand() * N));
+        return m;
+      };
+      if(!this.loops){
+        this.loopStep = 0;
+        this.loops = [13, 17, 23, 29].map(len => ({ len, notes: fresh(), rest: rand() < 0.3 }));
+      }
+      const step = this.loopStep++;
+      if(d >= 0.02) this.loops.forEach((L, li) => {
+        const pos = step % L.len;
+        if(pos === 0 && step > 0){
+          // the end of a pass: evolve
+          const n = L.notes.size, r = rand();
+          L.rest = rand() < 0.15 + 0.2 * (1 - d) - 0.12 * this.arcAmt() || (li === 3 && d < 0.3);   // sparser when the arc is low
+          if(r < 0.3 && n < 4 && n < want + 0.5) L.notes.set(Math.floor(rand() * L.len), Math.floor(rand() * N));
+          else if(r < 0.5 && n > 1 && n > want - 0.5){ const ks = [...L.notes.keys()]; L.notes.delete(ks[Math.floor(rand() * ks.length)]); }
+          else if(r < 0.7 && n){
+            // move a note a step up or down the scale
+            const ks = [...L.notes.keys()], k = ks[Math.floor(rand() * ks.length)];
+            L.notes.set(k, Math.max(0, Math.min(N - 1, L.notes.get(k) + (rand() < 0.5 ? -1 : 1))));
+          }
+        }
+        if(L.rest || !L.notes.has(pos)) return;
+        const m = notes[Math.min(N - 1, L.notes.get(pos))];
+        this.note(voice, m, t + rand() * 0.06, (0.62 + rand() * 0.3) * (li === 0 ? 1 : 0.9));
+      });
+      this.nextLoopAt += 60 / this.p.breath / 4 * (V.slow ? 1.5 : 1);
+    }
+
     breathFreq(b){
       const L = Math.pow(2, (this.p.light - 0.5) * 3.2) * this.mood.bright;
       return Math.min(this.sr * 0.45, 14000, (450 + 1100 * b * b) * L * Math.pow(2, 0.3 * this.arcAmt()));
@@ -1345,9 +1389,9 @@ function StillSynthModule(G){
       this.p[k] = v;
       if(prev === v) return;
       const now = this.now;
-      if(k === 'pitch' || k === 'a432'){ this.retuneDrone(1.2); this.droneLevel.gain.setTargetAtTime(this.droneGain(), now, 1); this.releasePads(5); this.pattern = null; }
+      if(k === 'pitch' || k === 'a432'){ this.retuneDrone(1.2); this.droneLevel.gain.setTargetAtTime(this.droneGain(), now, 1); this.releasePads(5); this.pattern = null; this.loops = null; }
       else if(k === 'mode'){
-        this.retuneDrone(2.5); this.releasePads(5); this.chordIndex = 0; this.pattern = null;
+        this.retuneDrone(2.5); this.releasePads(5); this.chordIndex = 0; this.pattern = null; this.loops = null;
         this.padLevel.setTargetAtTime(this.mood.padLevel || 1, now, 1);
         this.applyLight();
         this.nextNoteAt = Math.min(this.nextNoteAt, now + 3);
