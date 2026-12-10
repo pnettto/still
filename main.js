@@ -567,7 +567,7 @@
   const rgba = (c, a) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${Math.max(0, a).toFixed(4)})`;
   const dot = playBtn.querySelector('.dot');
 
-  let phase = 0, last = performance.now(), bright = 0.6, t = 0;
+  let phase = 0, last = performance.now(), lastDraw = -1e9, bright = 0.6, t = 0;
   function frame(now){
     const dt = Math.min(0.1, (now - last) / 1000); last = now;
     if(playing) { phase += dt * state.breath / 60; t += dt; }
@@ -595,8 +595,13 @@
       timerLast = Date.now();
     }
 
+    // the wash moves over seconds: drawn at ~30 fps (15 while the controls are hidden), whatever the display's rate
+    const every = body.classList.contains('hidden') ? 1000 / 15 : 1000 / 30;
+    if(now - lastDraw < every - 4){ requestAnimationFrame(frame); return; }
+    const ddt = Math.min(0.2, (now - lastDraw) / 1000); lastDraw = now;
+
     const target = PALETTES[state.mode];
-    for(let i = 0; i < 2; i++) for(let j = 0; j < 3; j++) col[i][j] += (target[i][j] - col[i][j]) * Math.min(1, dt / 3);
+    for(let i = 0; i < 2; i++) for(let j = 0; j < 3; j++) col[i][j] += (target[i][j] - col[i][j]) * Math.min(1, ddt / 3);
     const [bg, glow] = col;
     const L = (0.7 + state.light * 0.6) * bright;
     const w = canvas.width, h = canvas.height, m = Math.max(w, h);
@@ -619,7 +624,7 @@
     });
 
     dust.forEach(d => {
-      if(playing){ d.y -= d.v * dt; d.ph += dt * d.tw; }
+      if(playing){ d.y -= d.v * ddt; d.ph += ddt * d.tw; }
       if(d.y < -0.02){ d.y = 1.02; d.x = Math.random(); }
       g.fillStyle = rgba(glow, (0.07 + 0.07 * Math.sin(d.ph)) * bright);
       g.beginPath(); g.arc(d.x * w, d.y * h, d.s, 0, 6.283); g.fill();
@@ -627,7 +632,7 @@
 
     for(let i = glints.length - 1; i >= 0; i--){
       const p = glints[i];
-      p.age += dt;
+      p.age += ddt;
       if(p.age > p.life){ glints.splice(i, 1); continue; }
       const k = p.age / p.life, a = Math.min(1, p.age / 0.5) * Math.pow(1 - k, 2) * p.a * 0.22;
       const x = p.x * w, y = (p.y - k * 0.03) * h, r = 3 + 9 * k;
