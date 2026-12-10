@@ -1,19 +1,21 @@
 // STILL — the synthesizer: the score and every sound, in plain JS.
 // Runs in a Worker (live and export) so the real-time audio thread only copies samples.
 // Written as one function so it can be turned into a Worker from the page itself (works from file:// too).
-// It reproduces the Web Audio engine of audio.js (kept in test/legacy-audio.js as the reference):
-// same score, same random draws, same envelopes, filters, panning, rooms and compressor.
+// It began as a port of the first, pure Web Audio engine (same score, envelopes, filters, panning,
+// rooms and compressor), which is now retired.
 
 function StillSynthModule(G){
   'use strict';
   const BLOCK = 512;
   const HARP_GAIN = 0.092;
   // the level of the drone's overtones beside its lowest voice
-  const OVERTONES = 0.8;
+  const OVERTONES = 0;      // off: a round bass. (At 0.8 they carried the drone on phone speakers, but buzzed: "brrr")
   // nature: where its highs begin, how much of it reaches the music's rooms
-  const NAT_SPLIT = 2000, NAT_SEND = 0.35;          // the softened harp at the level of the old one                 // frames per internal block (also the reverb's first partition)
+  const NAT_SPLIT = 2000, NAT_SEND = 0.35;
+  const ROOM_CUT = 170;      // Hz: below this nothing goes into the rooms (12 dB/oct)
+  const NAT_LEVEL = 0.04;    // nature sits softly in the background (was 0.12: -9.5 dB)          // the softened harp at the level of the old one                 // frames per internal block (also the reverb's first partition)
 
-  // ------------------------------------------------------------ harmony (as in audio.js)
+  // ------------------------------------------------------------ harmony
   const HERE_CHORDS = [
     [0, 12, 19, 23, 26, 28], [-3, 9, 16, 19, 23, 24], [-7, 5, 12, 16, 19, 23],
     [-5, 7, 14, 21, 23, 26], [2, 14, 17, 21, 24, 28], [-7, 5, 12, 19, 21, 24],
@@ -46,8 +48,6 @@ function StillSynthModule(G){
                pad: 'soft', drone: 'soft', chordLen: 1.6, motion: 'echo', reg: 0, density: 0.6, bright: 0.65, padLevel: 1.15 },
     earth:   { scale: MIX, melody: [0, 1, 2, 4, 6], prog: [0, 6, 0, 3], voicing: 'open',
                pad: 'soft', drone: 'fifth', chordLen: 1.5, motion: 'ostinato', reg: 0, density: 1, bright: 0.9, padLevel: 0.7 },
-    raga:    { scale: BHAIRAV, melody: [0, 1, 2, 3, 4, 5, 6], chords: null,
-               pad: null, drone: 'tanpura', chordLen: 1, motion: 'raga', reg: 0, density: 0.9, bright: 1 },
     deep:    { scale: AEO, melody: [0, 2, 3, 4, 6], prog: [0, 5, 3, 0, 6], voicing: 'open',
                pad: 'dark', drone: 'sub', chordLen: 2, motion: 'loops', reg: -12, density: 0.45, bright: 0.45 },
   };
@@ -82,7 +82,7 @@ function StillSynthModule(G){
     flute:   { reg: 0,   step: 0.75 },
   };
 
-  // ------------------------------------------------------------ seeded randomness (as in audio.js)
+  // ------------------------------------------------------------ seeded randomness
   function mulberry(a){
     return function(){
       a |= 0; a = a + 0x6D2B79F5 | 0;
@@ -171,6 +171,8 @@ function StillSynthModule(G){
     for(let i = 0; i <= TBL; i++) t[i] *= W.norm;
     return W.tables[count] = t;
   }
+  // the level of a (peak-normalised) wave's fundamental
+  function fundamental(type){ waveTable(type, 1); return Math.abs(coef(type, 1)) * WAVES[type].norm; }
   function tableFor(type, freq, sr){
     if(type === 'sine') return waveTable('sine', 1);
     const allowed = sr / 2 / Math.max(1e-3, Math.abs(freq));
@@ -314,11 +316,6 @@ function StillSynthModule(G){
       this.a = Math.max(0, Math.min(BLOCK, this.startF - k0)); this.b = Math.max(0, Math.min(BLOCK, this.stopF - k0));
     }
   }
-  // a constant (a slowly gliding value), as a node, to modulate a param
-  class Const extends Node {
-    constructor(s, v){ super(s); this.offset = new Param(s, v || 0); }
-    process(){ const o = this.out, v = this.offset.process(); for(let i = 0; i < BLOCK; i++) o[i] = v[i]; }
-  }
   class Osc extends Source {
     constructor(s, type, freq){
       super(s); this.type = type || 'sine'; this.frequency = new Param(s, freq || 440); this.detune = { value: 0 };
@@ -414,6 +411,12 @@ function StillSynthModule(G){
       const w0 = Math.PI * fn, alpha = Math.sin(w0) / (2 * Math.pow(10, Q / 20)), cw = Math.cos(w0);
       const a0 = 1 + alpha;
       c[0] = (1 - cw) / 2 / a0; c[1] = (1 - cw) / a0; c[2] = (1 - cw) / 2 / a0; c[3] = -2 * cw / a0; c[4] = (1 - alpha) / a0;
+    } else if(type === 'highpass'){
+      if(fn >= 1){ c[0] = c[1] = c[2] = c[3] = c[4] = 0; return; }
+      if(fn <= 0){ c[0] = 1; c[1] = c[2] = c[3] = c[4] = 0; return; }
+      const w0 = Math.PI * fn, alpha = Math.sin(w0) / (2 * Math.pow(10, Q / 20)), cw = Math.cos(w0);
+      const a0 = 1 + alpha;
+      c[0] = (1 + cw) / 2 / a0; c[1] = -(1 + cw) / a0; c[2] = (1 + cw) / 2 / a0; c[3] = -2 * cw / a0; c[4] = (1 - alpha) / a0;
     } else {   // bandpass
       if(fn <= 0 || fn >= 1){ c[0] = c[1] = c[2] = c[3] = c[4] = 0; return; }
       if(Q <= 0){ c[0] = 1; c[1] = c[2] = c[3] = c[4] = 0; return; }
@@ -474,16 +477,28 @@ function StillSynthModule(G){
   // its work (FFT, multiply-adds, inverse FFT) is spread evenly over the blocks of that partition, and no
   // block has to do a big stage's work at once (the same arithmetic, so the same sound)
   const MAX_VOICES = 24;
+  const CALM = 1.3;          // the melody's gaps, longer: a background presence, not a performance
   const BREATHE = [1, 1.21, 1.43, 1.67, 1.92, 2.2];   // the pads' tones: their own cycles
   const STAGES = [[BLOCK, 0], [BLOCK * 4, BLOCK * 8], [BLOCK * 16, BLOCK * 32], [BLOCK * 64, BLOCK * 128]];
   // the steps of a stage's job, and their rough cost (in inner-loop iterations)
   const J_REV = 0, J_PASS = 1, J_SPLIT = 2, J_ZERO = 3, J_MAC = 4, J_Z = 5, J_IREV = 6, J_IPASS = 7, J_ACC = 8;
   class Rooms {
-    constructor(irs, sr){   // irs: [[L, R], ...]: one stereo impulse per room
-      this.rooms = irs.map(ir => {
-        const k = normScale(ir, sr);
-        return { L: ir[0], R: ir[1], k, len: ir[0].length, on: true };
+    // irs: [[L, R], ...]: one stereo impulse per room. shapes (optional): [{ T, p }] per room, the impulse's
+    // length (s) and envelope power, (1 - t/T)^p: then only its start is convolved exactly, and from about
+    // 0.4 s a cheap late tail (Tail, below) carries on, matched in level and decay.
+    constructor(irs, sr, shapes){
+      this.rooms = irs.map((ir, r) => {
+        const k = normScale(ir, sr);       // on the whole impulse, as the convolver would
+        let L = ir[0], R = ir[1];
+        if(shapes){
+          // fade the impulse out over [TAIL_A, TAIL_B] frames; the tail comes in over the same span
+          const n = Math.min(TAIL_B, L.length);
+          L = L.slice(0, n); R = R.slice(0, n);
+          for(let i = TAIL_A; i < n; i++){ const w = Math.cos((i - TAIL_A) / (TAIL_B - TAIL_A) * Math.PI / 2) ** 2; L[i] *= w; R[i] *= w; }
+        }
+        return { L, R, k, len: L.length, on: true };
       });
+      this.tails = shapes ? shapes.map((sh, r) => makeTail(sr, sh, this.rooms[r].k)) : null;
       const maxLen = Math.max(...this.rooms.map(r => r.len));
       this.stages = [];
       STAGES.forEach(([P, D], si) => {
@@ -558,6 +573,13 @@ function StillSynthModule(G){
         aL.fill(0, p, p + B); aR.fill(0, p, p + B);
       }
       this.pos = (this.pos + B) % this.ringN;
+      // the late tails
+      if(this.tails) for(let r = 0; r < this.rooms.length; r++){
+        const t = this.tails[r];
+        if(!this.rooms[r].on){ if(!t.clear){ t.reset(); t.clear = true; } continue; }
+        t.clear = false;
+        t.process(inL, inR, outs[r][0], outs[r][1]);
+      }
     }
     // run the job's steps until its share for this block is done (all of them in its last block)
     work(st){
@@ -612,6 +634,125 @@ function StillSynthModule(G){
         if(++j === ring) j = 0;
       }
     }
+  }
+  // ------------------------------------------------------------ the late tail: a feedback delay network
+  // The rooms' impulses are smooth, colourless noise (one-pole low-passed) under a slow envelope; after the
+  // first ~0.4 s an 8-line FDN (Hadamard mixing, input diffusion, a fixed one-pole colour) makes the same
+  // kind of tail for a fraction of the cost of convolving many seconds, and of the memory.
+  const TAIL_A = 16384, TAIL_B = 24576;      // frames: the convolution fades out, the tail fades in
+  // 8 lines (every other of these mutually prime lengths, 37-96 ms), each slowly modulated in length by up to 1 ms, so its
+  // resonances keep moving and never ring as a pitch: without that, a long tail sounds metallic
+  const TAIL_LENS_ALL = [
+    [1789, 1951, 2111, 2273, 2437, 2617, 2797, 2971, 3163, 3359, 3557, 3761, 3967, 4177, 4397, 4621],
+    [1801, 1973, 2131, 2297, 2459, 2633, 2819, 2999, 3187, 3373, 3581, 3779, 3989, 4201, 4421, 4649]];
+  const TN = 8, TMOD = 48;
+  const TAIL_LENS = TAIL_LENS_ALL.map(a => a.filter((_, i) => i % 2 === 0));     // lines; modulation depth (samples at 48 kHz: 1 ms, under 3 cents of pitch at these rates)
+  // one network per room, for both channels: left feeds the even lines, right the odd; each side is
+  // read back through its own orthogonal pattern of signs, so the two stay decorrelated
+  class Tail {
+    constructor(sr, t60, onset){
+      const sc = sr / 48000;
+      this.lens = TAIL_LENS[0].slice(0, TN).map((n, k) => Math.max(16, Math.round((k & 1 ? TAIL_LENS[1][k] : n) * sc)));
+      this.depth = TMOD * sc;
+      this.size = this.lens.map(n => n + Math.ceil(2 * this.depth) + 4);
+      this.lines = this.size.map(n => new Float32Array(n));
+      this.w = new Int32Array(TN);
+      this.g = new Float64Array(this.lens.map(n => Math.pow(10, -3 * n / (t60 * sr)) / Math.sqrt(TN)));   // × the Hadamard's scale
+      // the modulators: slow sines, each its own rate (0.05-0.25 Hz) and phase
+      this.mph = new Float64Array(TN); this.mrate = new Float64Array(TN);
+      for(let k = 0; k < TN; k++){ this.mph[k] = (k * 0.618) % 1; this.mrate[k] = (0.05 + 0.2 * ((k * 0.381) % 1)) / sr; }
+      this.d = new Float64Array(TN); this.dStep = new Float64Array(TN);
+      this.y = new Float64Array(TN); this.ap1 = new Float64Array(TN);
+      this.side = [0, 1].map(ch => {
+        const apLens = [142, 107, 379, 277].map(n => Math.max(2, Math.round(n * sr / 29761 * (ch ? 1.09 : 1))));
+        return { apLens, ap: apLens.map(n => new Float32Array(n)), apPtr: new Int32Array(4),
+          pre: new Float32Array(Math.max(1, onset - this.lens[0])), pp: 0, lp: 0, gain: 1 };
+      });
+      this.setMod(0);
+    }
+    reset(){
+      this.lines.forEach(l => l.fill(0)); this.ap1.fill(0);
+      this.side.forEach(c => { c.ap.forEach(a => a.fill(0)); c.pre.fill(0); c.lp = 0; });
+    }
+    // the read delays for the next 32 samples: from where they are to where the sines will be (linear in between)
+    setMod(steps){
+      for(let k = 0; k < TN; k++){
+        this.mph[k] += this.mrate[k] * 32; if(this.mph[k] >= 1) this.mph[k] -= 1;
+        const target = this.lens[k] + this.depth * (1 + Math.sin(2 * Math.PI * this.mph[k]));
+        if(!steps) this.d[k] = target;
+        this.dStep[k] = (target - this.d[k]) / 32;
+      }
+    }
+    // the pre-delay and input diffusion of one side, for one sample
+    static feed(c, x){
+      const pre = c.pre; let v = pre[c.pp]; pre[c.pp] = x; if(++c.pp === pre.length) c.pp = 0;
+      const ap = c.ap, apPtr = c.apPtr, apLens = c.apLens;
+      for(let k = 0; k < 4; k++){
+        const b = ap[k], j = apPtr[k], dd = b[j], gk = k < 2 ? 0.75 : 0.625;
+        const u = v + gk * dd; v = dd - gk * u; b[j] = u;
+        apPtr[k] = j + 1 === apLens[k] ? 0 : j + 1;
+      }
+      return v;
+    }
+    // adds the tail of (xL, xR) into (outL, outR), one block
+    process(xL, xR, outL, outR){
+      const lines = this.lines, size = this.size, w = this.w, g = this.g, d = this.d, dStep = this.dStep, y = this.y, ap1 = this.ap1;
+      const cL = this.side[0], cR = this.side[1], gL = cL.gain, gR = cR.gain;
+      let lpL = cL.lp, lpR = cR.lp;
+      for(let i = 0; i < BLOCK; i++){
+        if((i & 31) === 0) this.setMod(1);
+        const vL = Tail.feed(cL, xL[i]) * 0.5, vR = Tail.feed(cR, xR[i]) * 0.5;
+        // read each line at its (moving, fractional) delay; allpass interpolation keeps it flat in level
+        let oL = 0, oR = 0;
+        for(let k = 0; k < TN; k++){
+          const L = lines[k], n = size[k], dk = d[k];
+          let r = w[k] - dk; if(r < 0) r += n;
+          const r0 = r | 0, fr = r - r0, r1 = r0 === 0 ? n - 1 : r0 - 1;
+          const eta = (1 - fr) / (1 + fr);
+          const yk = eta * L[r0] + L[r1] - eta * ap1[k];
+          ap1[k] = yk; y[k] = yk;
+          oL += k & 1 ? -yk : yk; oR += k & 2 ? -yk : yk;
+          d[k] = dk + dStep[k];
+        }
+        // Hadamard (16), in place
+        for(let h = 1; h < TN; h <<= 1)
+          for(let a = 0; a < TN; a += h << 1)
+            for(let b = a; b < a + h; b++){ const p = y[b], q = y[b + h]; y[b] = p + q; y[b + h] = p - q; }
+        for(let k = 0; k < TN; k++){
+          lines[k][w[k]] = g[k] * y[k] + (k & 1 ? (k & 2 ? -vR : vR) : (k & 2 ? -vL : vL));
+          const q = w[k] + 1; w[k] = q === size[k] ? 0 : q;
+        }
+        lpL = lpL * 0.6 + oL * 0.4; lpR = lpR * 0.6 + oR * 0.4;        // the impulse's own colour
+        outL[i] += lpL * gL; outR[i] += lpR * gR;
+      }
+      cL.lp = Math.abs(lpL) < 1e-25 ? 0 : lpL; cR.lp = Math.abs(lpR) < 1e-25 ? 0 : lpR;
+    }
+  }
+  // the tail of a room whose impulse envelope is (1 - t/T)^p, scaled by k: the decay matched where the
+  // impulse has fallen 20 dB from the cross-over (it rings a little longer at the very end, where the
+  // impulse's envelope plunges), the level matched at the cross-over
+  function makeTail(sr, { T, p }, k){
+    const onset = Math.round(TAIL_A + (TAIL_B - TAIL_A) * 0.4), tc = onset / sr;
+    const env = t => t < T ? Math.pow(1 - t / T, p) : 0;
+    const t20 = T * (1 - Math.pow(10, -20 / (20 * p)) * (1 - tc / T));       // 20 dB below the level at tc
+    const slope = 20 / (t20 - tc), t60 = 60 / slope;                          // dB/s
+    const A0 = k * Math.sqrt(1 / 12) * env(tc);                               // the impulse's rms there (noise rms 0.289)
+    const tl = new Tail(sr, t60, onset);
+    // measure its own level, each side: an impulse in, 0.2-0.8 s after its onset, the decay taken out
+    for(let ch = 0; ch < 2; ch++){
+      const n = onset + Math.round(0.8 * sr), x = new Float32Array(BLOCK), z = new Float32Array(BLOCK), oL = new Float32Array(BLOCK), oR = new Float32Array(BLOCK);
+      let e = 0, m = 0;
+      for(let f = 0; f < n; f += BLOCK){
+        x.fill(0); if(f === 0) x[0] = 1; oL.fill(0); oR.fill(0);
+        if(ch) tl.process(z, x, oL, oR); else tl.process(x, z, oL, oR);
+        const o = ch ? oR : oL;
+        for(let i = 0; i < BLOCK; i++){ const t = (f + i - onset) / sr; if(t >= 0.2 && t < 0.8){ e += o[i] * o[i] * Math.pow(10, slope * t / 10); m++; } }
+      }
+      // (each output hears both inputs, so the music's energy arrives twice: -3 dB; +1.2 dB measured against the exact rooms)
+      tl.side[ch].gain = A0 / Math.sqrt(e / m) * 1.15 * Math.SQRT1_2;
+      tl.reset();
+    }
+    return tl;
   }
   // split the FFT of (a + i·b), a and b real, into the half spectra of a and of b
   function splitSpec(re, im, N, A, Bs){
@@ -710,7 +851,7 @@ function StillSynthModule(G){
       }
     }
   }
-  // the soft clip of audio.js: linear below −4.5 dBFS (a WaveShaper curve, 4096 points)
+  // the soft clip of the old engine: linear below −4.5 dBFS (a WaveShaper curve, 4096 points)
   const CURVE = (() => {
     const N = 4096, c = new Float32Array(N), K = 0.6;
     for(let i = 0; i < N; i++){
@@ -764,13 +905,13 @@ function StillSynthModule(G){
       this.modRand = mulberry(hash(this.seed, 77));
       this.arc = 0; this.arcTarget = 0; this.nextArcAt = 0;
       this.padDrift = { cents: 0, target: 0, tc: 10, next: 0 };
-      const prevRng = RNG; RNG = mulberry(this.seed);       // the rooms and the noise: the same draws as audio.js's export
+      const prevRng = RNG; RNG = mulberry(this.seed);       // the rooms and the noise: the same draws as the old engine's export
       const hall = this.impulse(9, 2.6), vast = this.impulse(16, 2.2);
       const len = this.sr * 2;
       this.noise = new Float32Array(len);
       for(let i = 0; i < len; i++) this.noise[i] = rand() * 2 - 1;
       RNG = prevRng;
-      this.rooms = new Rooms([hall, vast], this.sr);
+      this.rooms = new Rooms([hall, vast], this.sr, [{ T: 9, p: 2.6 }, { T: 16, p: 2.2 }]);
       this.comp = new Compressor(this.sr, -18, 30, 3, 0.05, 0.6);
 
       this.master = new Param(this, 1);
@@ -781,6 +922,7 @@ function StillSynthModule(G){
       this.melFilter = new Biquad(this, 'lowpass', 350, 0.3, 2);
       this.natLevel = new Param(this, this.natureGain());
       this.natSplit = new Biquad(this, 'lowpass', NAT_SPLIT, -3.0103, 2);
+      this.roomCut = new Biquad(this, 'highpass', ROOM_CUT, -3.0103, 2);
       this.drone();
       this.applySpace(true);
       this.applyLight(true);
@@ -798,12 +940,6 @@ function StillSynthModule(G){
         this.nextArcAt = now + 50 + r() * 100;
       }
       this.arc += (this.arcTarget - this.arc) * (1 - Math.exp(-dt / 35));
-      this.droneVoices.forEach(v => {
-        if(now < v.next) return;
-        const T = 7 + r() * 33;
-        v.drift.offset.setTargetAtTime((r() * 2 - 1) * 0.15, now, T / 3);
-        v.next = now + T;
-      });
       const d = this.padDrift;
       if(now >= d.next){ const T = 7 + r() * 33; d.target = (r() * 2 - 1) * 5; d.tc = T / 3; d.next = now + T; }
       d.cents += (d.target - d.cents) * (1 - Math.exp(-dt / d.tc));
@@ -831,30 +967,34 @@ function StillSynthModule(G){
     // ------------------------------------------------------------ ground (the drone)
     droneSpec(){
       const b = this.base;
-      return DRONES[this.mood.drone].map(([rel, g]) => {
+      const spec = DRONES[this.mood.drone].map(([rel, g]) => {
         let m = b + rel; while(m < 24) m += 12;
-        return [m, g];
+        return [m, g * 0.85];      // sines carry more fundamental than the old triangles: the same weight
       });
+      // voices on the same note, now exactly in tune, add up in phase (+3 dB or more on that one note, a
+      // resonant boom); they are scaled to the loudness they had when detuned (their powers summed)
+      const sum = {}, pow = {};
+      spec.forEach(([m, g]) => { sum[m] = (sum[m] || 0) + g; pow[m] = (pow[m] || 0) + g * g; });
+      return spec.map(([m, g]) => [m, g * Math.sqrt(pow[m]) / sum[m]]);
     }
     drone(){
       const g = new Gain(this, 0);
       g.gain.setValueAtTime(0, 0);
       g.gain.linearRampToValueAtTime(0.10, 14);
       this.droneLevel = new Gain(this, this.droneGain());
-      const f = new Biquad(this, 'lowpass', 320);
+      const f = new Biquad(this, 'lowpass', 320, -3.0103);   // no resonant peak
       g.connect(f).connect(this.droneLevel);
       this.droneVoices = this.droneSpec().map(([m, gain], i) => {
-        const o = new Osc(this, i === 0 ? 'sine' : 'triangle', this.mtof(m)); o.detune.value = [0, 3, -4, 2][i];
+        // the ground is still: pure sines, exactly in tune (no detune, no wobbling level), so nothing beats
+        const o = new Osc(this, 'sine', this.mtof(m));
         const og = new Gain(this, gain);
-        // a slow random glide on its level (it was a sine LFO): a new target every 7-40 s, eased
-        const drift = new Const(this, 0);
-        drift.connect(og.gain);
         o.connect(og).connect(g);
         o.start(0);
-        return { o, og, drift, next: 0 };
+        return { o, og };
       });
       // the overtones of the lowest voice: phone speakers can't play the drone's fundamental, but the
       // ear hears it in its overtones; through headphones they only add a little body
+      if(!OVERTONES) return;
       const [m0, g0] = this.droneSpec()[0];
       const fade = new Gain(this, 0);
       fade.gain.setValueAtTime(0, 0);
@@ -863,7 +1003,7 @@ function StillSynthModule(G){
       this.ovOsc = new Osc(this, 'sawtooth', this.mtof(m0));
       this.ovGain = new Gain(this, OVERTONES * g0);
       this.ovOsc.connect(this.ovGain).connect(fade).connect(new Biquad(this, 'bandpass', 380, 0.8))
-        .connect(new Biquad(this, 'lowpass', 800, 0)).connect(this.droneLevel);
+        .connect(new Biquad(this, 'lowpass', 520, 0)).connect(this.droneLevel);
       this.ovOsc.start(0);
     }
     droneGain(){
@@ -875,7 +1015,7 @@ function StillSynthModule(G){
       this.droneSpec().forEach(([m, gain], i) => {
         this.droneVoices[i].o.frequency.setTargetAtTime(this.mtof(m), now, tc);
         this.droneVoices[i].og.gain.setTargetAtTime(gain, now, tc);
-        if(i === 0){ this.ovOsc.frequency.setTargetAtTime(this.mtof(m), now, tc); this.ovGain.gain.setTargetAtTime(OVERTONES * gain, now, tc); }
+        if(i === 0 && this.ovOsc){ this.ovOsc.frequency.setTargetAtTime(this.mtof(m), now, tc); this.ovGain.gain.setTargetAtTime(OVERTONES * gain, now, tc); }
       });
     }
 
@@ -927,9 +1067,14 @@ function StillSynthModule(G){
         env.connect(pan);
         const tOscs = [];
         [-P.det, P.det].forEach((det, k) => {
-          const o = new Osc(this, P.types[k], fr);
-          o.detune.value = det + dets[k]; o.drift = this.padDrift;   // a little tape-like wander, shared
-          const og = new Gain(this, P.gains[k]);
+          // the low tones are round: sines below C3, no sawtooth below G3
+          const type = m < 48 ? 'sine' : m < 55 && P.types[k] === 'sawtooth' ? 'triangle' : P.types[k];
+          const o = new Osc(this, type, fr);
+          // low tones stay exactly in tune with the ground (two detuned sines down there wobble); the rest
+          // keep their chorus and a little shared tape-like wander
+          if(m < 55) o.detune.value = 0;
+          else { o.detune.value = det + dets[k]; o.drift = this.padDrift; }
+          const og = new Gain(this, P.gains[k] * fundamental(P.types[k]) / fundamental(type));   // the same fundamental as before
           o.connect(og).connect(env);
           o.start(when); o.stop(end);
           tOscs.push(o); oscs.push(o);
@@ -997,7 +1142,7 @@ function StillSynthModule(G){
     // a voice: the pan at its end, alive from its first source's start to its last source's stop (+ a short ring)
     voice(pan, when, srcs){ this.voices.push({ pan, srcs, startF: Math.floor(when * this.sr) }); }
 
-    // ------------------------------------------------------------ plucked strings (Karplus–Strong, as in audio.js)
+    // ------------------------------------------------------------ plucked strings (Karplus–Strong)
     string(kind, m){
       const key = kind + m + (this.p.a432 ? 'a' : 'b');
       if(this.strings.has(key)) return this.strings.get(key);
@@ -1055,7 +1200,7 @@ function StillSynthModule(G){
       return src;
     }
 
-    // ------------------------------------------------------------ melody voices (as in audio.js)
+    // ------------------------------------------------------------ melody voices
     note(voice, m, when, vel, path){
       seeded(hash(this.seed, Math.round(when * 1000), m, 2), () => this._note(voice, m, when, vel, path));
     }
@@ -1195,7 +1340,7 @@ function StillSynthModule(G){
       }
     }
 
-    // ------------------------------------------------------------ the scheduler (as in audio.js)
+    // ------------------------------------------------------------ the scheduler
     melodyNotes(){
       const M = this.mood, V = VOICES[this.p.voice] || VOICES.wood;
       return melodyFor(M).map(n => {
@@ -1266,7 +1411,7 @@ function StillSynthModule(G){
             this.beatIndex = 0;
           }
           const k = this.beatIndex++ % this.pattern.length;
-          if(d >= 0.02 && rand() < 0.2 + 0.75 * d) this.note(voice, this.pattern[k], this.nextBeatAt + rnd(0, 0.02), k === 0 ? 0.8 : rnd(0.45, 0.62));
+          if(d >= 0.02 && rand() < (0.2 + 0.75 * d) * 0.75) this.note(voice, this.pattern[k], this.nextBeatAt + rnd(0, 0.02), k === 0 ? 0.8 : rnd(0.45, 0.62));
           this.nextBeatAt += beat;
         }
         return;
@@ -1330,7 +1475,7 @@ function StillSynthModule(G){
         if(r < fig + 0.25) this.note(voice, pick(notes), t + step * rnd(1.2, 3.6), vel());
       }
 
-      let gap = (4 + rand() * 9) * Math.pow(4, (0.5 - d) * 2) / M.density * (1 - 0.4 * this.arcAmt());
+      let gap = (4 + rand() * 9) * Math.pow(4, (0.5 - d) * 2) / M.density * CALM * (1 + 0.35 * (1 - this.arcAmt()) / 2);
       if(V.slow) gap = Math.max(gap * 1.25, 3);
       if(M.motion === 'phrase' || M.motion === 'raga') gap *= 1.3;
       this.nextNoteAt += gap;
@@ -1345,7 +1490,7 @@ function StillSynthModule(G){
       if(this.nextLoopAt < now - 1) this.nextLoopAt = now + 0.3;
       if(now + 0.5 < this.nextLoopAt) return;
       const t = this.nextLoopAt, notes = this.melodyNotes(), N = notes.length;
-      const want = 0.4 + 2.4 * d;                     // notes a loop holds, on average
+      const want = 0.2 + 1.5 * d;                     // notes a loop holds, on average
       const fresh = () => {
         const k = 1 + Math.floor(rand() * Math.min(4, Math.max(1, want)));
         const m = new Map();
@@ -1380,10 +1525,10 @@ function StillSynthModule(G){
 
     breathFreq(b){
       const L = Math.pow(2, (this.p.light - 0.5) * 3.2) * this.mood.bright;
-      return Math.min(this.sr * 0.45, 14000, (450 + 1100 * b * b) * L * Math.pow(2, 0.3 * this.arcAmt()));
+      return Math.min(this.sr * 0.45, 14000, (450 + 1100 * b * b) * L * Math.pow(2, 0.15 * this.arcAmt()));
     }
 
-    // ------------------------------------------------------------ parameters (as in audio.js)
+    // ------------------------------------------------------------ parameters
     set(k, v){
       const prev = this.p[k];
       this.p[k] = v;
@@ -1406,7 +1551,7 @@ function StillSynthModule(G){
       else if(k === 'nature' && (!v || v === 'none')) this.setNatureData(null);
     }
     // phones: no bass to carry the music, but nature's hiss comes through whole, so it sits lower there
-    natureGain(){ return 0.12 * Math.pow(this.p.natureLevel / 0.5, 2) * (this.mobile ? 0.35 : 1); }
+    natureGain(){ return NAT_LEVEL * Math.pow(this.p.natureLevel / 0.5, 2) * (this.mobile ? 0.35 : 1); }
     // nature's highs, lowered: by 6 dB at the middle of light, 10 dB at dusk, 2 dB when radiant
     shelfGain(){ return Math.pow(10, (-6 + 8 * (this.p.light - 0.5)) / 20); }
 
@@ -1459,7 +1604,7 @@ function StillSynthModule(G){
       return true;
     }
     applyLight(instant){
-      const f = Math.min(this.sr * 0.45, 16000, 9000 * Math.pow(2, (this.p.light - 0.5) * 5.8) * Math.sqrt(this.mood.bright));
+      const f = Math.min(this.sr * 0.45, 16000, 6500 * Math.pow(2, (this.p.light - 0.5) * 5.8) * Math.sqrt(this.mood.bright));   // warmer (was 9000)
       if(instant) this.melFilter.frequency.value = f;
       else this.melFilter.frequency.setTargetAtTime(f, this.now, 0.4);
     }
@@ -1528,11 +1673,13 @@ function StillSynthModule(G){
       if(this.vastOffAt !== undefined && this.now > this.vastOffAt){ this.rooms.rooms[1].on = false; this.vastOn = false; this.vastOffAt = undefined; }
       // nature joins the music in its rooms and in the compressor, so the two are glued together
       const nat = this.natureBlock(), nL = this.nL, nR = this.nR;
-      let rL = bL, rR = bR;
-      if(nat){
-        rL = this.rL; rR = this.rR;
-        for(let i = 0; i < BLOCK; i++){ rL[i] = bL[i] + NAT_SEND * nL[i]; rR[i] = bR[i] + NAT_SEND * nR[i]; }
-      }
+      const rL = this.rL, rR = this.rR;
+      if(nat) for(let i = 0; i < BLOCK; i++){ rL[i] = bL[i] + NAT_SEND * nL[i]; rR[i] = bR[i] + NAT_SEND * nR[i]; }
+      else { rL.set(bL); rR.set(bR); }
+      // the rooms hear no deep bass: low notes ringing for seconds in a hall boom and resonate; the bass
+      // stays dry, close and round
+      const rc = this.roomCutF || (this.roomCutF = new Float32Array(BLOCK).fill(ROOM_CUT));
+      this.roomCut.run(rL, rL, 0, rc, true); this.roomCut.run(rR, rR, 1, rc, true);
       this.rooms.process(rL, rR, this.roomOut);
       const hL = this.roomOut[0][0], hR = this.roomOut[0][1], vL = this.roomOut[1][0], vR = this.roomOut[1][1];
       const hw = this.hallWet.process(), vw = this.vastWet.process(), dw = this.dry.process(), ms = this.master.process();

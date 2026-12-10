@@ -1,8 +1,12 @@
 // STILL — the controls, a quiet wash of light, the sitting timer
 
 (function(){
-  // the new engine (worker + worklet) where it can run; the old Web Audio one otherwise, or with ?legacy
-  const Engine = window.StillLive && !/[?&]legacy\b/.test(location.search) ? window.StillLive.Engine : window.Still.Engine;
+  // the engine (synth in a worker, streamed to a worklet); a silent stand-in where the browser is too old for it
+  class NoEngine {
+    constructor(p){ this.p = p; this.ctx = null; this.paused = false; this.unsupported = true; }
+    start(){} set(){} unlock(){ return false; } pause(){} resume(){} closing(){} breathPhase(){ return null; } breathe(){}
+  }
+  const Engine = window.StillLive && window.StillLive.Engine || NoEngine;
   const SPEED = parseFloat(new URLSearchParams(location.search).get('speed')) || 1;   // debug: fast-forward the timer
 
   // ------------------------------------------------------------ state
@@ -15,7 +19,7 @@
   const PERSONAL = ['volume', 'bells'];
 
   // presets: ready-made settings for a time of day or a kind of practice.
-  // "begin" is the original music; "surprise me" chooses for you.
+  // "begin" is the original music.
   const BEGIN = (() => {
     const o = {};
     Object.keys(DEFAULTS).forEach(k => { if(!PERSONAL.includes(k)) o[k] = DEFAULTS[k]; });
@@ -33,7 +37,6 @@
       { mode: 'tender', voice: 'bowl', nature: 'ocean', pitch: 5, breath: 5, melody: 0.3, drone: 0.55, light: 0.38, space: 0.72, natureLevel: 0.5 }],
     ['sleep', 'low and dark, rain, very little happening',
       { mode: 'deep', voice: 'harp', nature: 'rain', pitch: 4, breath: 4, melody: 0.18, drone: 0.6, light: 0.25, space: 0.78, natureLevel: 0.55 }],
-    ['surprise me', 'let it choose for you', null],
   ];
   const NOTES = ['G', 'A♭', 'A', 'B♭', 'B', 'C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯'];
   const words = list => v => list[Math.min(list.length - 1, Math.floor(v * list.length))];
@@ -44,7 +47,6 @@
     ['soulful', 'soulful', 'a song without words · tender strength'],
     ['tender', 'tender', 'inward · slow, consoling, each note answered'],
     ['earth', 'earth', 'grounded · a gentle figure, round and round'],
-    ['raga', 'raga', 'morning devotion · a tanpura and gliding lines'],
     ['deep', 'deep', 'for rest and sleep · low, dark, spacious'],
   ];
   const CHOICES = [
@@ -91,7 +93,6 @@
     soulful: [[17, 12, 30], [205, 184, 255]],
     tender:  [[9, 17, 26],  [168, 212, 236]],
     earth:   [[14, 19, 11], [222, 226, 160]],
-    raga:    [[30, 12, 6],  [255, 170, 96]],
     deep:    [[5, 7, 15],   [140, 156, 220]],
   };
 
@@ -146,12 +147,17 @@
   }
 
 
-  // moods
+  // moods: the first row of choices, above voice and nature
+  const moodsRow = document.createElement('div'); moodsRow.className = 'row';
+  const moodsLabel = document.createElement('label'); moodsLabel.textContent = 'mood';
+  const moodsBox = document.createElement('div'); moodsBox.className = 'opts';
+  moodsRow.append(moodsLabel, moodsBox);
+  $('choices').appendChild(moodsRow);
   const moodBtns = MOODS.map(([v, text, line]) => {
     const b = document.createElement('button');
     b.textContent = text; b.dataset.v = v;
     b.addEventListener('click', () => set('mode', v));
-    $('moods').appendChild(b);
+    moodsBox.appendChild(b);
     return b;
   });
   controls.mode = { sync(){ moodBtns.forEach(b => b.classList.toggle('on', b.dataset.v === state.mode)); } };
@@ -173,12 +179,9 @@
     controls[p.k] = { btns, sync(){ btns.forEach(b => b.classList.toggle('on', b.dataset.v === String(state[p.k]))); } };
   });
 
-  // presets — the same quiet style as voice and nature, so moods stay the main thing
-  const presetsRow = document.createElement('div'); presetsRow.className = 'row';
-  const presetsLabel = document.createElement('label'); presetsLabel.textContent = 'presets';
-  const presetsBox = document.createElement('div'); presetsBox.className = 'opts';
-  presetsRow.append(presetsLabel, presetsBox);
-  $('choices').appendChild(presetsRow);
+  // presets: the large words at the top, the first thing to choose (a whole setting at once);
+  // mood, voice and nature below refine it
+  const presetsBox = $('presets');
 
   const presetBtns = PRESETS.map(([name, title, values]) => {
     const b = document.createElement('button');
@@ -188,14 +191,12 @@
     return b;
   });
   function applyPreset(name, values, btn){
-    if(name === 'surprise me') return surprise(btn);
     const v = name === 'begin' ? BEGIN : values;
     Object.keys(v).forEach(k => set(k, v[k]));
   }
   function syncPresets(){
     presetBtns.forEach((b, i) => {
       const [name] = PRESETS[i];
-      if(name === 'surprise me'){ b.classList.remove('on'); return; }
       const v = name === 'begin' ? BEGIN : PRESETS[i][2];
       b.classList.toggle('on', Object.keys(v).every(k => state[k] === v[k]));
     });
@@ -273,18 +274,6 @@
   document.addEventListener('focusin', e => { const el = e.target.closest && e.target.closest('[data-tip]'); if(el) showTip(el); });
   document.addEventListener('focusout', e => { const el = e.target.closest && e.target.closest('[data-tip]'); if(el && !el.contains(e.relatedTarget)) hideTip(); });
 
-  function surprise(btn){
-    const pick = a => a[Math.floor(Math.random() * a.length)];
-    const r = (a, b) => Math.round((a + Math.random() * (b - a)) * 100) / 100;
-    const mode = pick(MOODS.filter(m => m[0] !== state.mode))[0];
-    set('mode', mode);
-    set('voice', pick(CHOICES[0].options)[0]);
-    set('nature', Math.random() < 0.45 ? 'none' : pick(CHOICES[1].options.slice(1))[0]);
-    set('pitch', 3 + Math.floor(Math.random() * 7));
-    set('breath', pick([4, 5, 5.5, 6, 6, 6.5, 7]));
-    set('melody', r(0.3, 0.7)); set('drone', r(0.3, 0.7)); set('light', r(0.35, 0.65)); set('space', r(0.4, 0.8));
-    feedback(btn, MOODS.find(m => m[0] === mode)[2].split(' · ')[0]);
-  }
   // sharing, through Pingo (https://pingo.pnetto.store/llms.txt), a private link shortener.
   // The key is in this file, so it is public: Pingo only accepts it from this app's domains, and
   // the worst anyone can do with it is make links, within Pingo's limits.
@@ -558,7 +547,7 @@
     keepPlaying();
     mediaControls();
     wake();
-    status('');
+    status(engine.unsupported ? 'this browser cannot play still' : '');
     playBtn.setAttribute('aria-label', 'pause');
     timerLast = Date.now(); armTimerEnd();
   }
@@ -607,12 +596,13 @@
   });
 
   // ------------------------------------------------------------ the sky: a quiet wash of colour
-  const canvas = $('sky'), g = canvas.getContext('2d');
+  const canvas = $('sky'), g = canvas.getContext('2d', { alpha: false });
+  const SKY = 0.25, PX = SKY / 0.5;     // the canvas's scale; sizes below were set for half resolution
   let W = 0, H = 0;
   function resize(){
-    // the wash is soft; rendering it at half resolution keeps it smooth and cheap
+    // the wash is soft; rendering it at a quarter of the resolution keeps it smooth and cheap (half the work of half resolution)
     W = window.innerWidth; H = window.innerHeight;
-    canvas.width = Math.max(1, Math.round(W / 2)); canvas.height = Math.max(1, Math.round(H / 2));
+    canvas.width = Math.max(1, Math.round(W * SKY)); canvas.height = Math.max(1, Math.round(H * SKY));
   }
   window.addEventListener('resize', resize); resize();
 
@@ -635,8 +625,14 @@
   const dot = playBtn.querySelector('.dot');
 
   let phase = 0, last = performance.now(), lastDraw = -1e9, bright = 0.6, t = 0;
+  let dotB = '', dotO = '';
   function frame(now){
-    const dt = Math.min(0.1, (now - last) / 1000); last = now;
+    // everything here moves over seconds: ~30 updates a second (10 while the controls are hidden) are
+    // plenty, whatever the display's rate; the frames between cost nothing
+    const every = body.classList.contains('hidden') ? 1000 / 10 : 1000 / 30;
+    if(now - lastDraw < every - 4){ requestAnimationFrame(frame); return; }
+    const ddt = Math.min(0.25, (now - lastDraw) / 1000); lastDraw = now;
+    const dt = Math.min(0.25, (now - last) / 1000); last = now;
     if(playing) { phase += dt * state.breath / 60; t += dt; }
     const heard = engine.breathPhase && engine.breathPhase();   // the new engine: follow the breath being heard
     if(heard !== null && heard !== undefined) phase = heard;
@@ -647,8 +643,9 @@
 
     // the one small light: breathes, and brightens when a note sounds
     if(started){
-      dot.style.setProperty('--b', (0.7 + 0.75 * breath + 0.25 * pulse).toFixed(3));
-      dot.style.setProperty('--o', ((0.45 + 0.4 * breath + 0.3 * pulse) * (playing ? 1 : 0.5)).toFixed(3));
+      const b = (0.7 + 0.75 * breath + 0.25 * pulse).toFixed(2), o = ((0.45 + 0.4 * breath + 0.3 * pulse) * (playing ? 1 : 0.5)).toFixed(2);
+      if(b !== dotB){ dot.style.setProperty('--b', b); dotB = b; }     // only when it changes: no style work otherwise
+      if(o !== dotO){ dot.style.setProperty('--o', o); dotO = o; }
     }
 
     // the sitting timer: wall-clock, so it stays honest across pauses and background tabs
@@ -662,10 +659,6 @@
       timerLast = Date.now();
     }
 
-    // the wash moves over seconds: drawn at ~30 fps (15 while the controls are hidden), whatever the display's rate
-    const every = body.classList.contains('hidden') ? 1000 / 15 : 1000 / 30;
-    if(now - lastDraw < every - 4){ requestAnimationFrame(frame); return; }
-    const ddt = Math.min(0.2, (now - lastDraw) / 1000); lastDraw = now;
 
     const target = PALETTES[state.mode];
     for(let i = 0; i < 2; i++) for(let j = 0; j < 3; j++) col[i][j] += (target[i][j] - col[i][j]) * Math.min(1, ddt / 3);
@@ -694,7 +687,7 @@
       if(playing){ d.y -= d.v * ddt; d.ph += ddt * d.tw; }
       if(d.y < -0.02){ d.y = 1.02; d.x = Math.random(); }
       g.fillStyle = rgba(glow, (0.07 + 0.07 * Math.sin(d.ph)) * bright);
-      g.beginPath(); g.arc(d.x * w, d.y * h, d.s, 0, 6.283); g.fill();
+      g.beginPath(); g.arc(d.x * w, d.y * h, d.s * PX, 0, 6.283); g.fill();
     });
 
     for(let i = glints.length - 1; i >= 0; i--){
@@ -702,7 +695,7 @@
       p.age += ddt;
       if(p.age > p.life){ glints.splice(i, 1); continue; }
       const k = p.age / p.life, a = Math.min(1, p.age / 0.5) * Math.pow(1 - k, 2) * p.a * 0.22;
-      const x = p.x * w, y = (p.y - k * 0.03) * h, r = 3 + 9 * k;
+      const x = p.x * w, y = (p.y - k * 0.03) * h, r = (3 + 9 * k) * PX;
       const grd = g.createRadialGradient(x, y, 0, x, y, r);
       grd.addColorStop(0, rgba(glow, a));
       grd.addColorStop(1, rgba(glow, 0));
@@ -746,8 +739,8 @@ if(/[?&]debug\b/.test(location.search)) (() => {
       c ? 'latency base ' + (c.baseLatency || 0).toFixed(3) + ' out ' + (c.outputLatency || 0).toFixed(3) + ' · ch ' + c.destination.maxChannelCount : '',
       c && c.getOutputTimestamp ? (o => 'output ts ctx ' + (o.contextTime || 0).toFixed(2) + ' perf ' + ((o.performanceTime || 0) / 1000).toFixed(2) + ' · created ' + (e.ctx && e.ctx === e.preCtx ? 'on tap' : 'in start'))(c.getOutputTimestamp()) : '',
       'master ' + (e.master ? e.master.gain.value.toFixed(2) : '-') + ' · vol ' + (e.volume ? e.volume.gain.value.toFixed(2) : '-') + ' · rms ' + rms + ' · paused ' + e.paused,
-      e.report ? 'new engine · buffer ' + (e.depth * 2048 / c.sampleRate).toFixed(2) + ' s · underruns ' + (e.underruns || 0) + ' · synth load ' + (e.report.load * 100).toFixed(0) + '%'
-        + ' · worst ' + (e.report.worst || 0).toFixed(1) + '/' + (2048 / c.sampleRate * 1000).toFixed(1) + ' ms · slow ' + (e.report.slow || 0) : 'old engine',
+      e.report ? 'buffer ' + (e.depth * 2048 / c.sampleRate).toFixed(2) + ' s · underruns ' + (e.underruns || 0) + ' · synth load ' + (e.report.load * 100).toFixed(0) + '%'
+        + ' · worst ' + (e.report.worst || 0).toFixed(1) + '/' + (2048 / c.sampleRate * 1000).toFixed(1) + ' ms · slow ' + (e.report.slow || 0) : 'engine not started',
       'activation ' + (navigator.userActivation ? navigator.userActivation.hasBeenActive : '?') + ' · ' + navigator.userAgent.slice(0, 90),
       'errors: ' + (errs.slice(-4).join(' | ') || 'none'),
     ].join('\n');

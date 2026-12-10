@@ -3,9 +3,47 @@
 // of glitching. Volume and pauses stay native (after the player), so they answer at once; nature is part of the synth.
 
 (function(){
+  // ------------------------------------------------------------ nature: a recording, decoded to 16-bit samples for the synth
+  // The recordings are base64 data in sounds/<name>.js (so they work from file:// too). The last seconds
+  // are folded over the first (equal power), so each loops without a seam.
+  const SCRIPTS = {};
+  function natureScript(name){
+    if(SCRIPTS[name]) return SCRIPTS[name];
+    return SCRIPTS[name] = new Promise((resolve, reject) => {
+      const have = () => window.STILL_SOUNDS && window.STILL_SOUNDS[name];
+      if(have()) return resolve(have());
+      const s = document.createElement('script');
+      s.src = 'sounds/' + name + '.js';
+      s.onload = () => have() ? resolve(have()) : reject(new Error('empty ' + name));
+      s.onerror = () => reject(new Error('could not load ' + name));
+      document.head.appendChild(s);
+    }).catch(e => { delete SCRIPTS[name]; throw e; });
+  }
+  function loadNatureData(name, rate){
+    const ctx = new OfflineAudioContext(2, 1, rate);
+    return natureScript(name).then(uri => {
+      const bin = atob(uri.slice(uri.indexOf(',') + 1));
+      const bytes = new Uint8Array(bin.length);
+      for(let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new Promise((res, rej) => ctx.decodeAudioData(bytes.buffer, res, rej));
+    }).then(buf => {
+      const X = Math.floor(Math.min(4, buf.duration / 6) * buf.sampleRate), len = buf.length - X;
+      return [0, 1].map(c => {
+        const a = buf.getChannelData(Math.min(c, buf.numberOfChannels - 1)), o = new Int16Array(len);
+        for(let i = 0; i < len; i++){
+          let x = a[i];
+          if(i < X){ const t = i / X; x = a[i] * Math.sin(t * Math.PI / 2) + a[len + i] * Math.cos(t * Math.PI / 2); }
+          x = Math.max(-1, Math.min(1, x)); o[i] = x < 0 ? x * 32768 : x * 32767;
+        }
+        return o;
+      });
+    });
+  }
+  window.StillLive = { loadNatureData, Engine: null };
+
   if(!window.StillSynthModule && typeof StillSynthModule === 'undefined') return;
   const AC = window.AudioContext || window.webkitAudioContext;
-  if(!AC || !window.AudioWorkletNode || !window.Worker) return;     // the old Web Audio engine plays instead
+  if(!AC || !window.AudioWorkletNode || !window.Worker) return;     // too old a browser: still can't play here
 
   const UA = navigator.userAgent;
   const MOBILE = /Android|iPhone|iPad|iPod/i.test(UA) || (/Macintosh/.test(UA) && navigator.maxTouchPoints > 1);
@@ -187,7 +225,7 @@
     // music's hall and glues it to the music; the old one fades out as the new one arrives
     setNature(kind){
       if(!kind || kind === 'none') return;      // the synth fades it out itself
-      window.Still.loadNatureData(kind, this.ctx.sampleRate).then(([L, R]) => {
+      loadNatureData(kind, this.ctx.sampleRate).then(([L, R]) => {
         if(this.p.nature !== kind) return;
         this.worker.postMessage({ type: 'nature', L, R, fade: MOBILE ? 20 : 5 }, [L.buffer, R.buffer]);
       }).catch(e => console.warn(e));
@@ -244,5 +282,5 @@
     }
   }
 
-  window.StillLive = { Engine };
+  window.StillLive.Engine = Engine;
 })();

@@ -1,6 +1,6 @@
 // How bright is a sound? Renders the synth with the given settings for 30 s and reports the spectral
 // centroid, the share of energy above 1.5 kHz, the crest factor and the level.
-//   node test/brightness.js "mode=raga&melody=0&drone=0&space=0"   (padLevel=0 silences the pads)
+//   node test/brightness.js "mode=tender&melody=0&drone=0&space=0"   (padLevel=0 silences the pads)
 global.window = global; require('../synth.js'); const { Synth } = window.StillSynth;
 const q = new URLSearchParams(process.argv[2] || '');
 const P = { mode: 'here', voice: 'wood', nature: 'none', pitch: 7, a432: false, breath: 6, melody: 0.5, drone: 0.5, light: 0.5, space: 0.5, natureLevel: 0.5, volume: 0.8, bells: 0 };

@@ -1,5 +1,8 @@
 :root {
   --ink: #f1e8da;
+  --panel: min(780px, 100%);   /* the controls share one width and one label column, so their edges line up */
+  --lab: 6.2em;
+  --gap: 22px;
   --glow: 255, 200, 140;
   --serif: "Cormorant Garamond", "EB Garamond", Garamond, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
   --ease: cubic-bezier(.25, .1, .25, 1);
@@ -9,7 +12,8 @@
 html, body { margin: 0; min-height: 100%; background: #120b08; color: var(--ink); }
 body { font-family: var(--serif); -webkit-font-smoothing: antialiased; overflow-x: hidden; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-button:focus-visible { outline: 1px solid rgba(var(--glow), .5); outline-offset: 4px; border-radius: 4px; }
+button:focus-visible { outline: none; text-shadow: 0 0 18px rgba(var(--glow), .7); }
+#play:focus-visible { box-shadow: 0 0 0 1px rgba(var(--glow), .5); }
 
 #sky { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; z-index: 0; }
 
@@ -61,34 +65,38 @@ body:not(.started) #play .dot { animation: wait 10s ease-in-out infinite; }
   color: rgba(241, 232, 218, .45); min-height: 1.3em; transition: opacity 1.2s ease;
 }
 
-/* moods: the heart of it */
-#moods { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px clamp(16px, 2.4vw, 34px); }
-#moods button {
+/* presets: the heart of it, large */
+#presets { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px clamp(16px, 2.4vw, 34px); }
+#presets button {
   position: relative; font-weight: 300; font-size: clamp(1.6rem, 2.75vw, 2.45rem); letter-spacing: .03em;
   color: rgba(241, 232, 218, .36); padding: 2px 0 8px;
   transition: color .9s var(--ease), text-shadow .9s var(--ease);
 }
-#moods button:hover { color: rgba(241, 232, 218, .78); }
-#moods button.on { color: var(--ink); text-shadow: 0 0 26px rgba(var(--glow), .55); }
-#moods button::after {
+#presets button:hover { color: rgba(241, 232, 218, .78); }
+#presets button.on { color: var(--ink); text-shadow: 0 0 26px rgba(var(--glow), .55); }
+#presets button::after {
   content: ""; position: absolute; left: 50%; bottom: 0; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%;
   background: rgb(var(--glow)); box-shadow: 0 0 10px 3px rgba(var(--glow), .55);
   opacity: 0; transform: scale(.3); transition: opacity .9s ease, transform .9s ease;
 }
-#moods button.on::after { opacity: 1; transform: none; }
+#presets button.on::after { opacity: 1; transform: none; }
 
 .rule {
-  width: min(640px, 80%); height: 1px; margin: clamp(22px, 4vh, 40px) 0;
+  width: var(--panel); height: 1px; margin: clamp(22px, 4vh, 40px) 0;
   background: linear-gradient(90deg, transparent, rgba(241, 232, 218, .13), transparent);
 }
 
-/* word choices */
-#choices { display: flex; flex-direction: column; gap: 14px; align-items: center; }
-.row { display: grid; grid-template-columns: 6.5em auto; align-items: baseline; column-gap: 18px; }
-.row > label, .slider > label {
-  font-size: .8rem; letter-spacing: .3em; color: rgba(241, 232, 218, .4); text-align: right; white-space: nowrap;
+/* word choices: one grid, labels right-aligned in a shared column, options starting on one line */
+#choices {
+  width: var(--panel); display: grid; grid-template-columns: var(--lab) 1fr;
+  column-gap: var(--gap); row-gap: 12px; align-items: baseline;
 }
-.opts { display: flex; flex-wrap: wrap; gap: 2px clamp(14px, 2vw, 24px); }
+.row { display: contents; }
+.row > label, .slider > label {
+  font-size: .78rem; letter-spacing: .3em; color: rgba(241, 232, 218, .38); text-align: right; white-space: nowrap;
+  text-transform: lowercase;
+}
+.opts { display: flex; flex-wrap: wrap; gap: 2px clamp(16px, 2.2vw, 28px); }
 .opts button {
   position: relative; font-size: 1.22rem; letter-spacing: .03em; color: rgba(241, 232, 218, .4); padding: 2px 0 6px;
   transition: color .7s var(--ease), text-shadow .7s var(--ease);
@@ -106,10 +114,10 @@ body:not(.started) #play .dot { animation: wait 10s ease-in-out infinite; }
 /* sliders */
 #sliders {
   display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: repeat(4, auto); grid-auto-flow: column;
-  column-gap: clamp(32px, 6vw, 80px); row-gap: 6px;
-  width: min(880px, 100%);
+  column-gap: clamp(28px, 4vw, 48px); row-gap: 4px;
+  width: var(--panel);
 }
-.slider { display: grid; grid-template-columns: 6.5em 1fr 7.6em; align-items: center; column-gap: 18px; min-height: 40px; }
+.slider { display: grid; grid-template-columns: var(--lab) 1fr 6.6em; align-items: center; column-gap: var(--gap); min-height: 40px; }
 .slider output { font-style: italic; font-size: 1.08rem; color: rgba(241, 232, 218, .72); letter-spacing: .02em; white-space: nowrap; }
 .slider output small { font-size: .8em; color: rgba(241, 232, 218, .32); margin-left: .45em; font-style: normal; letter-spacing: .06em; }
 .slider.idle output, .slider.idle input { opacity: .35; }
@@ -234,9 +242,10 @@ input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 2px rg
   #top nav { gap: .85rem; flex-wrap: wrap; justify-content: center; }
   #top button { font-size: .85rem; letter-spacing: .08em; }
   #stage { justify-content: flex-start; padding-top: 92px; width: calc(100vw - 32px); }
-  #moods { gap: 2px 18px; }
+  #presets { gap: 2px 18px; }
   #sliders { grid-template-columns: 1fr; grid-template-rows: none; grid-auto-flow: row; }
-  .row { grid-template-columns: 1fr; row-gap: 4px; justify-items: center; }
+  #choices { display: flex; flex-direction: column; align-items: center; gap: 14px; }
+  .row { display: grid; grid-template-columns: 1fr; row-gap: 4px; justify-items: center; }
   .row > label { text-align: center; }
   .opts { justify-content: center; }
   .slider { grid-template-columns: 5em 1fr 6.4em; column-gap: 12px; }
