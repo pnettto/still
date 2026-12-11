@@ -12,6 +12,15 @@ function StillSynthModule(G){
   const OVERTONES = 0;      // off: a round bass. (At 0.8 they carried the drone on phone speakers, but buzzed: "brrr")
   // nature: where its highs begin, how much of it reaches the music's rooms
   const NAT_SPLIT = 2000, NAT_SEND = 0.35;
+  const LOW = 57;            // MIDI: below A3, a chord's old tones leave quickly at a change
+  // two low tones are rough when they sit 6-45 Hz apart (C3 + E♭3 beat 25 times a second: a gritty
+  // buzz; closer than that is a slow swell, octaves and unisons are smooth)
+  function rough(a, b){
+    const iv = Math.abs(a - b) % 12;
+    if(iv === 0 || iv === 5 || iv === 7) return false;     // unisons, octaves, fourths and fifths are smooth
+    const fa = 440 * Math.pow(2, (Math.min(a, b) - 69) / 12), fb = 440 * Math.pow(2, (Math.max(a, b) - 69) / 12);
+    return fa < 330 && fb - fa > 2 && fb - fa < 45;
+  }
   const ROOM_CUT = 170;      // Hz: below this nothing goes into the rooms (12 dB/oct)
   const NAT_LEVEL = 0.04;    // nature sits softly in the background (was 0.12: -9.5 dB)          // the softened harp at the level of the old one                 // frames per internal block (also the reverb's first partition)
 
@@ -645,7 +654,7 @@ function StillSynthModule(G){
   const TAIL_LENS_ALL = [
     [1789, 1951, 2111, 2273, 2437, 2617, 2797, 2971, 3163, 3359, 3557, 3761, 3967, 4177, 4397, 4621],
     [1801, 1973, 2131, 2297, 2459, 2633, 2819, 2999, 3187, 3373, 3581, 3779, 3989, 4201, 4421, 4649]];
-  const TN = 8, TMOD = 48;
+  const TN = 8, TMOD = 48, TAIL_HP = 300;
   const TAIL_LENS = TAIL_LENS_ALL.map(a => a.filter((_, i) => i % 2 === 0));     // lines; modulation depth (samples at 48 kHz: 1 ms, under 3 cents of pitch at these rates)
   // one network per room, for both channels: left feeds the even lines, right the odd; each side is
   // read back through its own orthogonal pattern of signs, so the two stay decorrelated
@@ -658,21 +667,22 @@ function StillSynthModule(G){
       this.lines = this.size.map(n => new Float32Array(n));
       this.w = new Int32Array(TN);
       this.g = new Float64Array(this.lens.map(n => Math.pow(10, -3 * n / (t60 * sr)) / Math.sqrt(TN)));   // × the Hadamard's scale
-      // the modulators: slow sines, each its own rate (0.05-0.25 Hz) and phase
+      // the modulators: slow sines, each its own rate (0.03-0.12 Hz: faster smears tones into beats) and phase
       this.mph = new Float64Array(TN); this.mrate = new Float64Array(TN);
-      for(let k = 0; k < TN; k++){ this.mph[k] = (k * 0.618) % 1; this.mrate[k] = (0.05 + 0.2 * ((k * 0.381) % 1)) / sr; }
+      for(let k = 0; k < TN; k++){ this.mph[k] = (k * 0.618) % 1; this.mrate[k] = (0.03 + 0.09 * ((k * 0.381) % 1)) / sr; }
       this.d = new Float64Array(TN); this.dStep = new Float64Array(TN);
-      this.y = new Float64Array(TN); this.ap1 = new Float64Array(TN);
+      this.y = new Float64Array(TN);
       this.side = [0, 1].map(ch => {
         const apLens = [142, 107, 379, 277].map(n => Math.max(2, Math.round(n * sr / 29761 * (ch ? 1.09 : 1))));
         return { apLens, ap: apLens.map(n => new Float32Array(n)), apPtr: new Int32Array(4),
-          pre: new Float32Array(Math.max(1, onset - this.lens[0])), pp: 0, lp: 0, gain: 1 };
+          pre: new Float32Array(Math.max(1, onset - this.lens[0])), pp: 0, lp: 0, gain: 1,
+          h1: 0, h2: 0, hk: 1 - Math.exp(-2 * Math.PI * TAIL_HP / sr) };
       });
       this.setMod(0);
     }
     reset(){
-      this.lines.forEach(l => l.fill(0)); this.ap1.fill(0);
-      this.side.forEach(c => { c.ap.forEach(a => a.fill(0)); c.pre.fill(0); c.lp = 0; });
+      this.lines.forEach(l => l.fill(0));
+      this.side.forEach(c => { c.ap.forEach(a => a.fill(0)); c.pre.fill(0); c.lp = 0; c.h1 = c.h2 = 0; });
     }
     // the read delays for the next 32 samples: from where they are to where the sines will be (linear in between)
     setMod(steps){
@@ -686,6 +696,9 @@ function StillSynthModule(G){
     // the pre-delay and input diffusion of one side, for one sample
     static feed(c, x){
       const pre = c.pre; let v = pre[c.pp]; pre[c.pp] = x; if(++c.pp === pre.length) c.pp = 0;
+      // the long tail carries no low-mids (two one-pole high-passes, ~300 Hz): low tones ringing for
+      // seconds smear into a grainy, beating mud under the music; the first 0.4 s (exact) keeps them
+      c.h1 += (v - c.h1) * c.hk; v -= c.h1; c.h2 += (v - c.h2) * c.hk; v -= c.h2;
       const ap = c.ap, apPtr = c.apPtr, apLens = c.apLens;
       for(let k = 0; k < 4; k++){
         const b = ap[k], j = apPtr[k], dd = b[j], gk = k < 2 ? 0.75 : 0.625;
@@ -696,7 +709,7 @@ function StillSynthModule(G){
     }
     // adds the tail of (xL, xR) into (outL, outR), one block
     process(xL, xR, outL, outR){
-      const lines = this.lines, size = this.size, w = this.w, g = this.g, d = this.d, dStep = this.dStep, y = this.y, ap1 = this.ap1;
+      const lines = this.lines, size = this.size, w = this.w, g = this.g, d = this.d, dStep = this.dStep, y = this.y;
       const cL = this.side[0], cR = this.side[1], gL = cL.gain, gR = cR.gain;
       let lpL = cL.lp, lpR = cR.lp;
       for(let i = 0; i < BLOCK; i++){
@@ -706,11 +719,15 @@ function StillSynthModule(G){
         let oL = 0, oR = 0;
         for(let k = 0; k < TN; k++){
           const L = lines[k], n = size[k], dk = d[k];
+          // 4-point Hermite interpolation: smooth as the read point glides (allpass interpolation glitched
+          // each time it crossed a sample, smearing every low tone down by a few Hz: a beat against the dry tone)
           let r = w[k] - dk; if(r < 0) r += n;
-          const r0 = r | 0, fr = r - r0, r1 = r0 === 0 ? n - 1 : r0 - 1;
-          const eta = (1 - fr) / (1 + fr);
-          const yk = eta * L[r0] + L[r1] - eta * ap1[k];
-          ap1[k] = yk; y[k] = yk;
+          const r0 = r | 0, fr = r - r0;                                   // between r0 and the newer r0 + 1
+          const ia = r0 === 0 ? n - 1 : r0 - 1, ib = r0 + 1 === n ? 0 : r0 + 1, ic = ib + 1 === n ? 0 : ib + 1;
+          const xm1 = L[ia], x0 = L[r0], x1 = L[ib], x2 = L[ic];
+          const c1 = 0.5 * (x1 - xm1), c2 = xm1 - 2.5 * x0 + 2 * x1 - 0.5 * x2, c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
+          const yk = ((c3 * fr + c2) * fr + c1) * fr + x0;
+          y[k] = yk;
           oL += k & 1 ? -yk : yk; oR += k & 2 ? -yk : yk;
           d[k] = dk + dStep[k];
         }
@@ -1032,15 +1049,26 @@ function StillSynthModule(G){
       // voice leading: the tones the last chord shares with this one hold (no new attack); the others leave
       const prev = (this.padTones || []).filter(t => t.end > now + 1);
       const free = prev.slice();
+      // the bass never makes close intervals: two low tones a second or a third apart beat against each
+      // other (a tremolo, a resonance) — below C3 a tone that would sit 1-4 semitones from the ground or
+      // from a lower tone of the chord moves up an octave
+      const lows = this.droneSpec().map(([d]) => d);
+      const placed = chord.map(rel => {
+        let m = base + rel;
+        for(let n = 0; n < 2 && lows.some(x => rough(x, m)); n++) m += 12;
+        lows.push(m);
+        return m;
+      });
       let last = 0;
       chord.forEach((rel, i) => {
-        const m = base + rel, fr = this.mtof(m);
+        const m = placed[i], fr = this.mtof(m);
         const peak = (i === 0 ? 0.05 : 0.035) * (m > 60 ? 0.7 : 1) * (m > 72 ? 0.7 : 1);
         const c = (BREATHE[i] || BREATHE[BREATHE.length - 1]) * (1 + (rand() * 2 - 1) * 0.15) - 1;   // 0 for the first tone (about)
         const t0 = when + c * Tb * 0.5 * spread;
         const att = (P.attack + rand() * 2) * (1 + c * 0.5 * spread);
         const hold = when + dur - 1 + (c - 0.35) * Tb * 0.3 * spread, rel8 = 8 * (1 + c * 0.4 * spread);
         const pan0 = (rand() * 2 - 1) * 0.6, dets = [(rand() - 0.5) * 4, (rand() - 0.5) * 4];
+        if(placed.indexOf(m) < i) return;      // the same note twice (detuned, they would beat): once is enough
         const k = free.findIndex(t => t.m === m);
         if(k >= 0){
           // held: the envelope carries on to this chord's end (back up to its level if it had begun to leave)
@@ -1070,9 +1098,9 @@ function StillSynthModule(G){
           // the low tones are round: sines below C3, no sawtooth below G3
           const type = m < 48 ? 'sine' : m < 55 && P.types[k] === 'sawtooth' ? 'triangle' : P.types[k];
           const o = new Osc(this, type, fr);
-          // low tones stay exactly in tune with the ground (two detuned sines down there wobble); the rest
+          // tones below C4 stay exactly in tune (two detuned oscillators down there wobble); the rest
           // keep their chorus and a little shared tape-like wander
-          if(m < 55) o.detune.value = 0;
+          if(m < 60) o.detune.value = 0;
           else { o.detune.value = det + dets[k]; o.drift = this.padDrift; }
           const og = new Gain(this, P.gains[k] * fundamental(P.types[k]) / fundamental(type));   // the same fundamental as before
           o.connect(og).connect(env);
@@ -1085,8 +1113,19 @@ function StillSynthModule(G){
       });
       // the tones not shared: in most moods they fade in about two seconds while the new ones breathe in
       // (here keeps its long, slow releases)
+      // the old chord's low tones leave in ~2.5 s as the new chord begins (in every mood): a slow release
+      // down there would beat against the new bass
+      free.filter(t => t.m < LOW).forEach(t => {
+        const g = t.env.gain, fs = Math.max(now, when);
+        g.cancelAndHoldAtTime(now);
+        const level = t.peakAt > now ? t.peak : g.value;
+        if(t.peakAt > now) g.linearRampToValueAtTime(t.peak, Math.min(t.peakAt, fs));
+        g.setValueAtTime(level, fs); g.linearRampToValueAtTime(0, fs + 2.5);
+        t.oscs.forEach(o => o.stop(fs + 2.7));
+        t.end = Math.min(t.end, fs + 2.7);
+      });
       if(!M.padLongRelease){
-        free.forEach(t => {
+        free.filter(t => t.m >= LOW).forEach(t => {
           const g = t.env.gain, fs = Math.max(now, when + 0.4 * P.attack);
           g.cancelAndHoldAtTime(now);
           const reach = t.peakAt > now, level = reach ? t.peak : g.value;
@@ -1202,6 +1241,11 @@ function StillSynthModule(G){
 
     // ------------------------------------------------------------ melody voices
     note(voice, m, when, vel, path){
+      // a low note a second or third from the ground or from a low pad tone sounding then: an octave up
+      if(m < 62){
+        const low = this.droneSpec().map(([d]) => d).concat((this.padTones || []).filter(t => t.end > when).map(t => t.m));
+        for(let n = 0; n < 2 && low.some(x => rough(x, m)); n++) m += 12;
+      }
       seeded(hash(this.seed, Math.round(when * 1000), m, 2), () => this._note(voice, m, when, vel, path));
     }
     _note(voice, m, when, vel, path){
@@ -1245,7 +1289,9 @@ function StillSynthModule(G){
         out.gain.value = 0.05 * vel;
         const md = modal(); md.connect(out);
         [[1, 1, 11], [2.76, 0.42, 7.5], [5.4, 0.2, 4.2], [8.93, 0.08, 2.4]].forEach(([ratio, amp, decay], i) => {
-          [-1, 1].forEach(s => md.partial(fr * ratio + s * (0.35 + i * 0.4), amp * 0.55, 0.006 + i * 0.002, when + decay, when + decay + 0.1));
+          // the pair's split makes the bowl's slow shimmer; low down it reads as tremolo, so it narrows there
+          const split = (0.35 + i * 0.4) * Math.min(1, Math.max(0.25, (fr - 150) / 250));
+          [-1, 1].forEach(s => md.partial(fr * ratio + s * split, amp * 0.55, 0.006 + i * 0.002, when + decay, when + decay + 0.1));
         });
         md.start(when);
         thump(Math.min(fr * 1.5, 900), 0.7, 0.25 * vel, 0.05, 'lowpass');
@@ -1347,6 +1393,8 @@ function StillSynthModule(G){
         let m = this.base + n + M.reg + V.reg;
         while(m < 40) m += 12;
         while(m > 93) m -= 12;
+        // low notes a second or third from the ground would beat against it: an octave up
+        if(this.droneSpec().some(([d]) => rough(d, m))) m += 12;
         return m;
       });
     }
