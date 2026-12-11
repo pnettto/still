@@ -13,13 +13,15 @@ function StillSynthModule(G){
   // nature: where its highs begin, how much of it reaches the music's rooms
   const NAT_SPLIT = 2000, NAT_SEND = 0.35;
   const LOW = 57;            // MIDI: below A3, a chord's old tones leave quickly at a change
-  // two low tones are rough when they sit 6-45 Hz apart (C3 + E♭3 beat 25 times a second: a gritty
-  // buzz; closer than that is a slow swell, octaves and unisons are smooth)
+  // two tones are rough when they fall in one critical band of the ear and beat fast (from ~0.15 to
+  // ~1.1 of its width, ERB): a low fifth (C2 + G2, 33 Hz apart) buzzes, a fifth from C3 up is smooth.
+  // Unisons and octaves never are.
   function rough(a, b){
-    const iv = Math.abs(a - b) % 12;
-    if(iv === 0 || iv === 5 || iv === 7) return false;     // unisons, octaves, fourths and fifths are smooth
+    const iv = Math.abs(a - b);
+    if(iv % 12 === 0) return false;
     const fa = 440 * Math.pow(2, (Math.min(a, b) - 69) / 12), fb = 440 * Math.pow(2, (Math.max(a, b) - 69) / 12);
-    return fa < 330 && fb - fa > 2 && fb - fa < 45;
+    const erb = 24.7 * (4.37 * (fa + fb) / 2000 + 1), d = fb - fa;
+    return d > 0.15 * erb && d < 1.1 * erb;
   }
   const ROOM_CUT = 170;      // Hz: below this nothing goes into the rooms (12 dB/oct)
   const NAT_LEVEL = 0.04;    // nature sits softly in the background (was 0.12: -9.5 dB)          // the softened harp at the level of the old one                 // frames per internal block (also the reverb's first partition)
@@ -933,7 +935,8 @@ function StillSynthModule(G){
 
       this.master = new Param(this, 1);
       this.hallWet = new Param(this, 0); this.vastWet = new Param(this, 0); this.dry = new Param(this, 1);
-      this.padFilter = new Biquad(this, 'lowpass', 700, 0.4, 2);
+      this.padFilter = new Biquad(this, 'lowpass', 700, 0, 2);      // no resonant bump
+      this.subCut = new Biquad(this, 'highpass', 38, -3.0103, 2);  // the rumble below the music's lowest note
       this.padLevel = new Param(this, this.mood.padLevel || 1);
       this.tanFilter = new Biquad(this, 'lowpass', 1600, 1, 2);
       this.melFilter = new Biquad(this, 'lowpass', 350, 0.3, 2);
@@ -984,9 +987,17 @@ function StillSynthModule(G){
     // ------------------------------------------------------------ ground (the drone)
     droneSpec(){
       const b = this.base;
-      const spec = DRONES[this.mood.drone].map(([rel, g]) => {
-        let m = b + rel; while(m < 24) m += 12;
-        return [m, g * 0.85];      // sines carry more fundamental than the old triangles: the same weight
+      // nothing below G1 (49 Hz): felt rather than heard, and it buzzes on small speakers. The whole ground
+      // moves up together, so the root stays the lowest voice
+      let shift = 0;
+      const lowest = Math.min(...DRONES[this.mood.drone].map(([rel]) => b + rel));
+      while(lowest + shift < 31) shift += 12;
+      const spec = DRONES[this.mood.drone].map(([rel, g]) => [b + rel + shift, g * 0.85]);   // (sines: the old triangles' weight)
+      // the ground is consonant: a voice rough against a lower one (a low fifth) goes up an octave
+      const placed = [];
+      spec.slice().sort((u, v) => u[0] - v[0]).forEach(v => {
+        for(let n = 0; n < 3 && placed.some(u => rough(u, v[0])); n++) v[0] += 12;
+        placed.push(v[0]);
       });
       // voices on the same note, now exactly in tune, add up in phase (+3 dB or more on that one note, a
       // resonant boom); they are scaled to the loudness they had when detuned (their powers summed)
@@ -1049,19 +1060,20 @@ function StillSynthModule(G){
       // voice leading: the tones the last chord shares with this one hold (no new attack); the others leave
       const prev = (this.padTones || []).filter(t => t.end > now + 1);
       const free = prev.slice();
-      // the bass never makes close intervals: two low tones a second or a third apart beat against each
-      // other (a tremolo, a resonance) — below C3 a tone that would sit 1-4 semitones from the ground or
-      // from a lower tone of the chord moves up an octave
+      // no tone may beat against the ground or another tone of the chord (rough, above): it moves up an
+      // octave or more until it sits smoothly, or is left out
       const lows = this.droneSpec().map(([d]) => d);
       const placed = chord.map(rel => {
         let m = base + rel;
-        for(let n = 0; n < 2 && lows.some(x => rough(x, m)); n++) m += 12;
+        for(let n = 0; n < 4 && lows.some(x => rough(x, m)); n++) m += 12;
+        if(lows.some(x => rough(x, m))) return null;
         lows.push(m);
         return m;
       });
       let last = 0;
       chord.forEach((rel, i) => {
-        const m = placed[i], fr = this.mtof(m);
+        const m = placed[i]; if(m === null) return;
+        const fr = this.mtof(m);
         const peak = (i === 0 ? 0.05 : 0.035) * (m > 60 ? 0.7 : 1) * (m > 72 ? 0.7 : 1);
         const c = (BREATHE[i] || BREATHE[BREATHE.length - 1]) * (1 + (rand() * 2 - 1) * 0.15) - 1;   // 0 for the first tone (about)
         const t0 = when + c * Tb * 0.5 * spread;
@@ -1096,7 +1108,8 @@ function StillSynthModule(G){
         const tOscs = [];
         [-P.det, P.det].forEach((det, k) => {
           // the low tones are round: sines below C3, no sawtooth below G3
-          const type = m < 48 ? 'sine' : m < 55 && P.types[k] === 'sawtooth' ? 'triangle' : P.types[k];
+          // pads are soft-edged: no sawtooth anywhere (triangles instead, at the same fundamental), pure sines below C4
+          const type = m < 60 ? 'sine' : P.types[k] === 'sawtooth' ? 'triangle' : P.types[k];
           const o = new Osc(this, type, fr);
           // tones below C4 stay exactly in tune (two detuned oscillators down there wobble); the rest
           // keep their chorus and a little shared tape-like wander
@@ -1244,7 +1257,7 @@ function StillSynthModule(G){
       // a low note a second or third from the ground or from a low pad tone sounding then: an octave up
       if(m < 62){
         const low = this.droneSpec().map(([d]) => d).concat((this.padTones || []).filter(t => t.end > when).map(t => t.m));
-        for(let n = 0; n < 2 && low.some(x => rough(x, m)); n++) m += 12;
+        for(let n = 0; n < 3 && low.some(x => rough(x, m)); n++) m += 12;
       }
       seeded(hash(this.seed, Math.round(when * 1000), m, 2), () => this._note(voice, m, when, vel, path));
     }
@@ -1737,6 +1750,8 @@ function StillSynthModule(G){
         oR[i] = (bR[i] * dw[i] + hR[i] * hw[i] + vR[i] * vw[i]) * ms[i];
       }
       if(nat) for(let i = 0; i < BLOCK; i++){ oL[i] += nL[i] * ms[i]; oR[i] += nR[i] * ms[i]; }
+      const sc = this.subCutF || (this.subCutF = new Float32Array(BLOCK).fill(38));
+      this.subCut.run(oL, oL, 0, sc, true); this.subCut.run(oR, oR, 1, sc, true);
       this.comp.process(oL, oR, BLOCK);
       // the sources that have finished
       if(this.blk % 16 === 0) this.sources = this.sources.filter(s => s.stopF > k0);
