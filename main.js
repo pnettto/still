@@ -274,10 +274,10 @@
   document.addEventListener('focusin', e => { const el = e.target.closest && e.target.closest('[data-tip]'); if(el) showTip(el); });
   document.addEventListener('focusout', e => { const el = e.target.closest && e.target.closest('[data-tip]'); if(el && !el.contains(e.relatedTarget)) hideTip(); });
 
-  // sharing, through Pingo (https://pingo.pnetto.store/llms.txt), a private link shortener.
+  // sharing, through Pingo (https://pingo.pnetto.space/llms.txt), a private link shortener.
   // The key is in this file, so it is public: Pingo only accepts it from this app's domains, and
   // the worst anyone can do with it is make links, within Pingo's limits.
-  const PINGO = { base: 'https://pingo.pnetto.store', key: 'pingo_877d19aede96eaf154de5b097e6811e25be8c671959121f2' };
+  const PINGO = { base: 'https://pingo.pnetto.space', key: 'pingo_877d19aede96eaf154de5b097e6811e25be8c671959121f2' };
   const timeout = ms => (window.AbortSignal && AbortSignal.timeout) ? AbortSignal.timeout(ms) : undefined;
   const fnv = text => 'h' + Array.from(text).reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0, 2166136261);
 

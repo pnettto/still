@@ -2,7 +2,7 @@
 
 *Music for sitting quietly.*
 
-**→ [still.pnetto.store](https://still.pnetto.store/)**
+**→ [still.pnetto.space](https://still.pnetto.space/)**
 
 A meditation and yoga music maker, grown from the generative music of **here**. Open `index.html` and touch the small light. It begins exactly where *here* begins: the same warm drone, the same slow chords breathing six times a minute, the same soft wooden voice. From there you steer.
 
@@ -25,7 +25,7 @@ A meditation and yoga music maker, grown from the generative music of **here**. 
 
 **Export** saves an MP3 (10, 20, 30 or 60 minutes) of exactly the current settings, composed fresh, with a soft beginning and three bowls at the end. It renders faster than real time.
 
-**Share** copies a short link (`pingo.pnetto.store/ab3de`) through [Pingo](https://pingo.pnetto.store/llms.txt), the owner's link shortener, and remembers it per set of settings. The key lives in `main.js`, so it is public: Pingo only accepts it from this app's domain, and the worst anyone can do with it is create links within Pingo's limits. If Pingo is unreachable, or the page isn't served over https, share quietly falls back to the long link, which always works.
+**Share** copies a short link (`pingo.pnetto.space/ab3de`) through [Pingo](https://pingo.pnetto.space/llms.txt), the owner's link shortener, and remembers it per set of settings. The key lives in `main.js`, so it is public: Pingo only accepts it from this app's domain, and the worst anyone can do with it is create links within Pingo's limits. If Pingo is unreachable, or the page isn't served over https, share quietly falls back to the long link, which always works.
 
 Also: **bells**, a soft bowl every 5, 10, 15 or 20 minutes of music, for coming back to the breath. A sitting timer that ends with three bowls, an optional A = 432 Hz tuning, **here** (back to the beginning) and **share** (copies a link to the exact music). Settings are remembered between visits.
 
@@ -46,7 +46,7 @@ Keys: `space` pause · `h` hide everything · `f` fullscreen · double-click a s
 - Levels were checked offline (`OfflineAudioContext`). Every mood sits within about 4 dB of *here*, and peaks stay below −7 dBFS at the default volume.
 
 ## Deploy
-Live at **[still.pnetto.store](https://still.pnetto.store/)**, a custom domain on the Cloudflare Pages project `still` (`still-7xm.pages.dev`). It is a direct upload, not linked to GitHub, so pushing does not deploy. There is no build step: upload the app files as they are. Bump the `?v=` on the script and style links in `index.html` with each deploy, or phones keep the old code. `_headers` also asks browsers to recheck `.js` and `.css` files.
+Live at **[still.pnetto.space](https://still.pnetto.space/)**, a custom domain on the Cloudflare Pages project `still` (`still-7xm.pages.dev`). It is a direct upload, not linked to GitHub, so pushing does not deploy. There is no build step: upload the app files as they are. Bump the `?v=` on the script and style links in `index.html` with each deploy, or phones keep the old code. `_headers` also asks browsers to recheck `.js` and `.css` files.
 
 ```sh
 mkdir -p /tmp/still-dist && cp -r index.html _headers synth.js live.js main.js export.js style.css sounds vendor /tmp/still-dist/
